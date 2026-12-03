@@ -11,7 +11,7 @@
 # Stateful per component (mirror of references/risk-checklist.md):
 #   buzz      → buzz-pgdata buzz-redisdata buzz-miniodata buzz-git frontdoor-hermes opc-keys
 #   hermes    → hermes-data hermes-profiles frontdoor-hermes
-#   paperclip → paperclip-data opc-prototypes opc-prototyper-home opc-keys
+#   paperclip → paperclip-data opc-prototypes opc-prototyper-home opc-assets opc-keys
 #   tencentdb → tencentdb-core-data tencentdb-core-config tencentdb-hub-data tencentdb-proxy-data
 # Regenerable caches (*-nix, *-omp) are never backed up.
 set -euo pipefail
@@ -43,14 +43,14 @@ declare -A STOP_SERVICES=(
 declare -A VOLUMES=(
   [buzz]="buzz-pgdata buzz-redisdata buzz-miniodata buzz-git frontdoor-hermes opc-keys"
   [hermes]="hermes-data hermes-profiles frontdoor-hermes"
-  [paperclip]="paperclip-data opc-prototypes opc-prototyper-home opc-keys"
+  [paperclip]="paperclip-data opc-prototypes opc-prototyper-home opc-assets opc-keys"
   [tencentdb]="tencentdb-core-data tencentdb-core-config tencentdb-hub-data tencentdb-proxy-data"
 )
 [ -n "${VOLUMES[$PROJ]:-}" ] || usage
 
+# The archives and metadata can contain credentials.
+umask 077
 mkdir -p "$BKDIR"
-# Docker bind mounts require an absolute host path; callers commonly pass a
-# relative backup path such as backups/hermes-... .
 BKDIR="$(cd "$BKDIR" && pwd)"
 MANIFEST="$BKDIR/manifest.sha256"
 [ ! -e "$MANIFEST" ] || { echo "FAIL $BKDIR already contains a backup (manifest exists)"; exit 1; }
@@ -63,7 +63,8 @@ for v in ${VOLUMES[$PROJ]}; do
   full="${PNAME}_${v}"
   docker volume inspect "$full" >/dev/null 2>&1 || { echo "FAIL  volume $full missing (compose never created it?)"; exit 1; }
   echo "  $v"
-  docker run --rm -v "$full":/data -v "$BKDIR":/backup alpine:3 tar czf "/backup/${v}.tar.gz" -C /data .
+  docker run --rm -v "$full":/data:ro alpine:3 tar cf - -C /data . \
+    | gzip -1 > "$BKDIR/${v}.tar.gz"
 done
 
 echo "── write meta + manifest ──"

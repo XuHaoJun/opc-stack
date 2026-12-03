@@ -205,7 +205,7 @@ RUN opc-build-patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/omp-acpx-runtime
   && opc-build-patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/custom-acp-command-probe.patch \
   && opc-build-patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/harness-health-verification.patch \
   && opc-build-patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/unassigned-comment-wake.patch \
-  && rm /tmp/omp-acpx-runtime-env.patch /tmp/task-bound-runtime-mcp.patch /tmp/acpx-terminal-projection.patch /tmp/custom-acp-command-probe.patch /tmp/harness-health-verification.patch /tmp/unassigned-comment-wake.patch /usr/local/bin/opc-build-patch
+  && rm /tmp/omp-acpx-runtime-env.patch /tmp/task-bound-runtime-mcp.patch /tmp/acpx-terminal-projection.patch /tmp/custom-acp-command-probe.patch /tmp/harness-health-verification.patch /tmp/unassigned-comment-wake.patch
 # Upstream now attests provider releases separately; pack identity binds the
 # actual ACPX patch bytes. Keep upstream's generated provider profiles intact.
 RUN node packages/paperclip-runner/scripts/generate-acpx-profiles.mjs --check
@@ -217,6 +217,9 @@ RUN find packages/paperclip-runner/runner packages/paperclip-runner/protocol -ty
 ARG PAPERCLIP_BUILD_COMMIT=""
 RUN pnpm --filter @paperclipai/ui build
 RUN pnpm --filter @paperclipai/plugin-sdk build
+COPY opc/patches/disable-public-assistant-mcp.patch /tmp/
+RUN opc-build-patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/disable-public-assistant-mcp.patch \
+  && rm /tmp/disable-public-assistant-mcp.patch /usr/local/bin/opc-build-patch
 # The server build runs scripts/write-build-stamp.mjs, which stamps the built
 # commit into dist/build-info.json. The build context has no .git, so the
 # script reads PAPERCLIP_BUILD_COMMIT instead. Docker exposes the ARG above

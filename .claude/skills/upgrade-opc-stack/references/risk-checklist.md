@@ -9,7 +9,7 @@ Source of truth for `upgrade-opc-stack` skill checks. Keep in sync when
 |---|---|---|
 | buzz | `buzz-pgdata` `buzz-redisdata` `buzz-miniodata` `buzz-git` `frontdoor-hermes` `opc-keys` | `buzz-nix` `buzz-omp` `frontdoor-nix` `frontdoor-omp` |
 | hermes | `hermes-data` `hermes-profiles` `frontdoor-hermes` | `hermes-nix` `hermes-omp` |
-| paperclip | `paperclip-data` `opc-prototypes` `opc-prototyper-home` `opc-keys` | `paperclip-mise` |
+| paperclip | `paperclip-data` `opc-prototypes` `opc-prototyper-home` `opc-assets` `opc-keys` | `paperclip-mise` |
 | tencentdb | `tencentdb-core-data` `tencentdb-core-config` `tencentdb-hub-data` `tencentdb-proxy-data` | — |
 
 Rationale: `*-nix` stores are caches (seeded at boot, self-heal, wipable via
@@ -27,6 +27,8 @@ including shared keys, dashboard homes and nested prototype workloads):
 | hermes | `hermes hermes-dashboard frontdoor` |
 | paperclip | `paperclip paperclip-bootstrap podenv host-sync-claude buzz-keys tencentdb-bootstrap devenv-expert-leases` |
 | tencentdb | `tencentdb-core tencentdb-bootstrap tencentdb-hub tencentdb-proxy` |
+
+Pause one-off `scripts/opc-assets` writes during the Paperclip backup or restore.
 
 The upgrade engine resumes collateral runtime services (`hermes-dashboard`
 for Buzz, `podenv` for Paperclip). Restore first verifies every checksum,

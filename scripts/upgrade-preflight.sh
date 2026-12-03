@@ -210,7 +210,7 @@ paperclip)
   # Probe all overlays the Dockerfile applies, independently of SQL changes.
   tmp="$(mktemp -d)"
   if git -C "$UP" archive "$TAG" | tar -x -C "$tmp"; then
-    for overlay in omp-acpx-runtime-env task-bound-runtime-mcp acpx-terminal-env acpx-terminal-projection custom-acp-command-probe harness-health-verification unassigned-comment-wake; do
+    for overlay in omp-acpx-runtime-env task-bound-runtime-mcp acpx-terminal-env acpx-terminal-projection custom-acp-command-probe harness-health-verification unassigned-comment-wake disable-public-assistant-mcp; do
       pf="patches/paperclip/patches/$overlay.patch"
       if [ ! -f "$pf" ]; then
         finding "overlay patch missing: $pf"

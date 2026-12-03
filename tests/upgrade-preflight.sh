@@ -312,6 +312,14 @@ cat > "$fx/patches/paperclip/patches/acpx-terminal-env.patch" <<'EOF'
  package-env
 +scoped-terminal-env
 EOF
+printf 'assistant-ingress\n' > "$p/server/src/app.ts"
+cat > "$fx/patches/paperclip/patches/disable-public-assistant-mcp.patch" <<'EOF'
+--- a/server/src/app.ts
++++ b/server/src/app.ts
+@@ -1 +1,2 @@
+ assistant-ingress
++disabled-by-default
+EOF
 git_tag "$p" v1.0.0
 printf 'CREATE TABLE b();\n' > "$p/packages/db/src/migrations/0002_b.sql"
 git_tag "$p" v1.1.0
@@ -325,7 +333,7 @@ git -C "$p" checkout -q v1.0.0
 run paperclip runner-manifest-missing
 expect_rc 1 "paperclip runner manifest required by Docker COPY"
 expect_out "build input GONE at runner-manifest-missing: packages/paperclip-runner/antigravity-distributions.json" "paperclip runner manifest required by Docker COPY"
-for overlay in omp-acpx-runtime-env task-bound-runtime-mcp acpx-terminal-env acpx-terminal-projection custom-acp-command-probe harness-health-verification unassigned-comment-wake; do
+for overlay in omp-acpx-runtime-env task-bound-runtime-mcp acpx-terminal-env acpx-terminal-projection custom-acp-command-probe harness-health-verification unassigned-comment-wake disable-public-assistant-mcp; do
     git -C "$p" checkout -q v1.0.0
     if [ "$overlay" = task-bound-runtime-mcp ]; then
         printf 'export const runtimeTools = false;\n' > "$p/server/src/services/heartbeat.ts"
@@ -339,6 +347,8 @@ for overlay in omp-acpx-runtime-env task-bound-runtime-mcp acpx-terminal-env acp
         printf 'package-env changed\n' > "$p/patches/acpx@0.22.0.patch"
     elif [ "$overlay" = acpx-terminal-projection ]; then
         printf 'changed\n' > "$p/packages/paperclip-runner/terminal.ts"
+    elif [ "$overlay" = disable-public-assistant-mcp ]; then
+        printf 'changed\n' > "$p/server/src/app.ts"
     else
         printf 'export const config = {changed: true};\n' > "$p/packages/adapters/claude-local/src/server/acp.ts"
     fi

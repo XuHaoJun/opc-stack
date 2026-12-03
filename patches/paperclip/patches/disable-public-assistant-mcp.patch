@@ -1,0 +1,20 @@
+--- a/server/src/app.ts
++++ b/server/src/app.ts
+@@ -600,11 +600,14 @@
+     }),
+   );
+   let mcpConfig: ReturnType<typeof publicMcpConfig> = null;
+-  try { mcpConfig = publicMcpConfig(process.env, opts.authPublicBaseUrl); }
+-  catch { logger.warn("Assistant connections require an HTTPS public URL (HTTP loopback is allowed for development)."); }
++  // OPC deploys without external Assistant and Runner MCP ingress unless opted in.
++  if (process.env.OPC_ENABLE_PUBLIC_MCP === "1") {
++    try { mcpConfig = publicMcpConfig(process.env, opts.authPublicBaseUrl); }
++    catch { logger.warn("Assistant connections require an HTTPS public URL (HTTP loopback is allowed for development)."); }
++  }
+   const publicMcpOAuth = mcpConfig ? createPublicMcpOAuth(db, mcpConfig) : null;
+   const publicMcpIngress = Router();
+-  publicMcpIngress.use(dotPrincipalHttp.router);
++  if (publicMcpOAuth) publicMcpIngress.use(dotPrincipalHttp.router);
+ 
+   app.use(cloudRuntimeIdentityMiddleware(db));
+   // Routine probes stop before session/actor resolution, even after claim.
