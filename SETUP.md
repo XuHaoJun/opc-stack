@@ -316,11 +316,12 @@ model), but it is deliberately not consumed: that would make container boot
 depend on the endpoint being reachable and parseable, and the catalog row is
 richer (output cap, effort tiers, price) than that field.
 
-Set `OMP_MODEL_CONTEXT_WINDOW` / `OMP_MODEL_MAX_TOKENS` in `.env` only when the
-model id is **not** in omp's catalog (self-hosted or private names) — then the
-entrypoint writes them into `models.yml` and omp uses them instead of its local
-fallback. They tune omp's local budget; they do not change the request sent to
-the provider.
+Set `OMP_MODEL_CONTEXT_WINDOW` / `OMP_MODEL_MAX_TOKENS` in `.env` when the
+endpoint's limits differ from omp's bundled match, or when no catalog row
+matches. These values override omp's local budget, not the provider's limits.
+For Magpie's `codex/gpt-6.2-sol:high`, use `500000` / `128000` if its
+`/v1/models` lists those limits for `codex/gpt-6.2-sol`. The `:high` suffix
+selects the reasoning effort at Magpie.
 
 Reconciliation rule (`patches/*/opc-model-seed.sh`, one file, three copies
 checked byte-identical by `scripts/prepare.sh`): the entrypoint records the
@@ -1068,7 +1069,7 @@ nixpkgs packages: it is installed into the seed image and copied into the
 volume, so review the `nix` and `live-nix` rows independently.
 
 `omp` (Oh My Pi) — the Paperclip executor agent runtime — is mise-managed:
-the entrypoint installs the prebuilt `github:can1357/oh-my-pi@18.19.0` into each
+the entrypoint installs the prebuilt `github:can1357/oh-my-pi@19.4.1` into each
 `*-mise` volume on first boot (and re-adds it if missing). The nix derivation
 can't build in image environments (bun EPERM), so omp is not part of the nix
 seed. It runs as the `Fullstack Engineer` agent via the claude_local adapter
@@ -1084,7 +1085,7 @@ that container until its image has been rebuilt with the new bootstrap pin.
 
 ```bash
 for c in buzz frontdoor hermes hermes-dashboard paperclip; do
-  docker compose exec -T -u root "$c" mise use -g github:can1357/oh-my-pi@18.19.0
+  docker compose exec -T -u root "$c" mise use -g github:can1357/oh-my-pi@19.4.1
 done
 for c in buzz frontdoor hermes hermes-dashboard paperclip; do
   echo -n "$c: "; docker compose exec -T "$c" omp --version
@@ -1097,8 +1098,8 @@ being shadowed by the old global.
 
 This changes the version selected for new omp invocations; it does not restart
 an already-running agent. Keep the old mise install until verification is
-complete. To roll back this cutover, select
-`github:can1357/oh-my-pi@18.11.1` with the same `mise use -g` command.
+complete. To roll back, select the previously installed version with the same
+`mise use -g` command.
 
 Search: `nix search nixpkgs <name>`. Wipe a store: `docker volume rm opc_hermes-nix`.
 
