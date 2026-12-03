@@ -1,0 +1,32 @@
+--- a/packages/adapter-utils/src/acpx-engine/stock-runtime-options.ts
++++ b/packages/adapter-utils/src/acpx-engine/stock-runtime-options.ts
+@@ -32,6 +32,8 @@
+     ?? ((input: Parameters<NonNullable<AcpRuntimeOptions["spawnAgent"]>>[0]): ChildProcess => spawn(input.command, [...input.args], input.options));
+   return {
+     ...stock,
++    // Terminal callbacks are spawned inside ACPX, not through spawnAgent.
++    ...(agentEnvironment ? { terminalEnvironment: agentEnvironment } : {}),
+     spawnAgent: (input) => {
+       const child = launch({ ...input, options: {
+         ...input.options,
+--- a/packages/paperclip-runner/src/drivers/acpx/acpx-runtime-adapter.ts
++++ b/packages/paperclip-runner/src/drivers/acpx/acpx-runtime-adapter.ts
+@@ -438,8 +438,8 @@
+     const name = mcpBearerVariable(index);
+     return name ? `\${${name}}` : bearerToken;
+   };
+-  // The agent's complete launch environment. ACPX's own environment handling
+-  // (credential checks, ACP terminals) keeps reading this process's environment.
++  // The verified agent receives its provider-specific launch additions below;
++  // ACPX terminals use the sanitized sandbox projection, without MCP bearers.
+   const agentEnvironment = (): Record<string, string> => ({
+     ...definedEnvironment(options.launchEnvironment),
+     ...(options.profile.agent === "claude"
+@@ -460,6 +460,7 @@
+   });
+   const runtimeOptions: AcpRuntimeOptions = {
+     cwd: options.cwd,
++    terminalEnvironment: () => definedEnvironment(options.launchEnvironment),
+     ...(instructionAdmission || modeBinding ? { protocolGuardFactory: () => {
+       const instructions = instructionAdmission?.createGuard();
+       const mode = modeBinding?.createGuard();

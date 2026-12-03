@@ -136,6 +136,7 @@ async function runGate() {
     metadata: {opcTerminalAuthorityTest: marker},
   });
   evidence.agentId = agent.id; save();
+  const libraries = ['server/acpx@0.22.0', 'provider-pack/acpx@0.22.0'];
   for (let index = 0; index < 2; index++) {
     const wake = await api('POST', `/agents/${agent.id}/wakeup`, {source: 'on_demand', triggerDetail: 'manual',
       reason: marker, forceFreshSession: true, idempotencyKey: `${marker}-${index}`, payload: {}});
@@ -177,7 +178,7 @@ async function runGate() {
       let diagnostic;
       try { diagnostic = JSON.parse(match[1]); } catch { continue; }
       entry.fixtureFailures.push({
-        library: ['acpx@0.12.0', 'acpx@0.13.1'].includes(diagnostic.library) ? diagnostic.library : null,
+        library: libraries.includes(diagnostic.library) ? diagnostic.library : null,
         mode: ['default', 'override', 'default-after-override'].includes(diagnostic.mode) ? diagnostic.mode : null,
         stage: safeStages.has(diagnostic.stage) ? diagnostic.stage : null,
         consumerStage: safeStages.has(diagnostic.consumerStage) ? diagnostic.consumerStage : null,
@@ -193,7 +194,7 @@ async function runGate() {
     const match = chunks.match(/OPC_TERMINAL_REPORT (\[[^\n]*\])/);
     assert.ok(match, 'authenticated terminal report absent');
     const reports = JSON.parse(match[1]);
-    assert.deepEqual(reports.map(r => [r.library, r.mode]), ['acpx@0.12.0', 'acpx@0.13.1'].flatMap(library =>
+    assert.deepEqual(reports.map(r => [r.library, r.mode]), libraries.flatMap(library =>
       ['default', 'override', 'default-after-override'].map(mode => [library, mode])));
     for (const report of reports) {
       assert.equal(report.type, 'opc_terminal_authority');
@@ -202,7 +203,7 @@ async function runGate() {
       assert.equal(report.jwtClaimsMatch, true); assert.equal(report.serverAuthorityAbsent, true);
     }
     entry.reports = reports; save();
-    console.log(`PASS  genuine run ${index + 1}: acpx .12 + provider-pack .13 default/overlay/unchanged base; real HTTP actor/JWT/run match; signer absent`);
+    console.log(`PASS  genuine run ${index + 1}: server and provider-pack ACPX default/overlay/unchanged base; real HTTP actor/JWT/run match; signer absent`);
   }
 }
 try { await runGate(); }

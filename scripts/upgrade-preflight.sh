@@ -38,7 +38,7 @@ declare -A SUBMODULE=(
 declare -A PATCH_INPUTS=(
   [buzz]="Cargo.toml crates web admin-web package.json pnpm-lock.yaml pnpm-workspace.yaml patches migrations"
   [hermes]="pyproject.toml uv.lock package.json web ui-tui apps/shared plugins docker scripts"
-  [paperclip]="package.json pnpm-lock.yaml patches scripts/docker-entrypoint.sh server ui packages/db"
+  [paperclip]="package.json pnpm-lock.yaml pnpm-workspace.yaml patches scripts/docker-entrypoint.sh server ui packages/db docker/tailscale.LICENSE packages/paperclip-runner/acpx-profiles.json packages/paperclip-runner/antigravity-distributions.json"
   [tencentdb]="MemoryCore MemoryProxy MemoryPanel MemoryKnowledge deploy/panel-knowledge-combined"
 )
 # The upstream files our patched Dockerfiles/entrypoints were ADAPTED FROM.
@@ -207,11 +207,10 @@ buzz)
   ;;
 
 paperclip)
-  # Every build overlay is independent: dependency lock, local omp runtime,
-  # and task-bound MCP advertisement. Probe each even without SQL changes.
+  # Probe all overlays the Dockerfile applies, independently of SQL changes.
   tmp="$(mktemp -d)"
   if git -C "$UP" archive "$TAG" | tar -x -C "$tmp"; then
-    for overlay in omp-acpx-runtime-env task-bound-runtime-mcp acpx-terminal-env acpx-profile-attestation custom-acp-command-probe harness-health-verification; do
+    for overlay in omp-acpx-runtime-env task-bound-runtime-mcp acpx-terminal-env acpx-terminal-projection custom-acp-command-probe harness-health-verification unassigned-comment-wake; do
       pf="patches/paperclip/patches/$overlay.patch"
       if [ ! -f "$pf" ]; then
         finding "overlay patch missing: $pf"

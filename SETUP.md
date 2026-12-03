@@ -802,7 +802,6 @@ docker compose exec frontdoor cat /opt/data/issue-watchers/watcher.log
 
 Use this for large, private input files that don't belong in Git. Only trusted
 local tasks using the project's default Git worktree source are supported.
-The OPC implementation stays on Paperclip `v2026.1106.0`.
 
 On an existing deployment, install the overlay and recreate the Paperclip
 service to mount the new volume (this does not change the upstream pin):

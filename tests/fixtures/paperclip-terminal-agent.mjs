@@ -2,6 +2,7 @@
 // JSON-lines ACP transport stimulus. No provider, model, tool emulation or auth minting.
 import readline from 'node:readline';
 import {randomUUID} from 'node:crypto';
+import {spawn} from 'node:child_process';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {createRequire} from 'node:module';
 import {readFileSync} from 'node:fs';
@@ -10,7 +11,8 @@ const filename = fileURLToPath(import.meta.url);
 const directory = path.dirname(filename);
 const consumer = fileURLToPath(new URL('./paperclip-terminal-consumer.mjs', import.meta.url));
 const providerChild = process.argv.includes('--provider-child');
-const library = providerChild ? 'acpx@0.13.1' : 'acpx@0.12.0';
+const acpxVersion = '0.22.0';
+const library = `${providerChild ? 'provider-pack' : 'server'}/acpx@${acpxVersion}`;
 const pending = new Map();
 let sequence = 0;
 const send = message => process.stdout.write(`${JSON.stringify({jsonrpc: '2.0', ...message})}\n`);
@@ -27,7 +29,7 @@ function call(method, params) {
   });
 }
 async function providerPackReports(sessionId) {
-  const report = {library: 'acpx@0.13.1', stage: 'provider-module-resolution', mode: null, terminalExitCode: null};
+  const report = {library: `provider-pack/acpx@${acpxVersion}`, stage: 'provider-module-resolution', mode: null, terminalExitCode: null};
   let runtime;
   let handle;
   let text = '';
@@ -37,7 +39,7 @@ async function providerPackReports(sessionId) {
   try {
     const requireProvider = createRequire('/opt/paperclip-runner/provider-pack/package.json');
     const manifest = JSON.parse(readFileSync(requireProvider.resolve('acpx/package.json'), 'utf8'));
-    if (manifest.version !== '0.13.1') throw new Error('unexpected provider SDK');
+    if (manifest.version !== acpxVersion) throw new Error('unexpected provider SDK');
     // Use the same public runtime API as the actual provider pack. There is no
     // public acpx/client export; no opaque chunk name or export alias is used.
     const resolved = requireProvider.resolve('acpx/runtime');
@@ -47,6 +49,7 @@ async function providerPackReports(sessionId) {
       report.stage = 'provider-run-environment-isolation';
       throw new Error('unsafe outer run environment');
     }
+    const providerEnvironment = {...safeEnvironment, HOME: directory, XDG_CONFIG_HOME: path.join(directory, 'provider-config')};
     // Only this owned fixture process gets a harmless host-only marker AFTER
     // taking its genuine run environment snapshot. No signer/key is minted.
     process.env.BETTER_AUTH_SECRET = 'test-host-only';
@@ -54,17 +57,14 @@ async function providerPackReports(sessionId) {
       cwd: directory, permissionMode: 'approve-all', nonInteractivePermissions: 'deny', timeoutMs: 60000,
       agentRegistry: createAgentRegistry({overrides: {fixture: ['node', filename, '--provider-child']}}),
       // The real SDK uses this store, but it never leaves this fixture process.
-      // Authority is supplied only by the ephemeral factory, not sessionOptions
-      // or persisted record fields, so no session save contains the run JWT.
+      // Authority uses the ephemeral child-only overlay, not sessionOptions
+      // or the stored record, so no session save contains the run JWT.
       sessionStore: {
         async load(id) { return records.has(id) ? structuredClone(records.get(id)) : undefined; },
         async save(record) { records.set(record.acpxRecordId, structuredClone(record)); },
       },
-      spawnEnvironment: () => ({...safeEnvironment}),
-      onSessionNotification: notification => {
-        const message = notification.update;
-        if (message.sessionUpdate === 'agent_message_chunk' && message.content.type === 'text') text += message.content.text;
-      },
+      terminalEnvironment: () => providerEnvironment,
+      spawnAgent: ({command, args, options}) => spawn(command, [...args], {...options, env: providerEnvironment}),
     });
     report.stage = 'provider-session-create';
     handle = await runtime.ensureSession({sessionKey: `opc-terminal-${randomUUID()}`, agent: 'fixture',
@@ -76,6 +76,7 @@ async function providerPackReports(sessionId) {
     // reports emitted only after real terminal callback HTTP authentication.
     for await (const event of turn.events) {
       if (event.type === 'error') report.stage = 'provider-real-terminal-prompt';
+      if (event.type === 'text_delta' && event.stream === 'output') text += event.text;
     }
     const result = await turn.result;
     if (result.status !== 'completed') throw new Error('provider turn failed');

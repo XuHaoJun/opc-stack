@@ -52,6 +52,24 @@ RUN usermod -u $USER_UID --non-unique node \
   && groupmod -g $USER_GID --non-unique node \
   && usermod -g $USER_GID -d /paperclip node
 
+FROM base AS tailscale-client
+ARG TARGETARCH
+WORKDIR /out
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) digest=720cbbccbfc03d8b55df72afc19e5a72e31b0f65934700aa6fa38074d4ad7bf7 ;; \
+      arm64) digest=e900b0e6e25023a1e504b2c237ce2a32ea0535e006f8c1a1097a490886493b6c ;; \
+      *) echo "Unsupported Tailscale architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    curl --fail --silent --show-error --location --retry 2 --connect-timeout 15 --max-time 120 --proto '=https' --proto-redir '=https' \
+      "https://pkgs.tailscale.com/stable/tailscale_1.104.5_${TARGETARCH}.tgz" -o tailscale.tgz; \
+    printf '%s  tailscale.tgz\n' "$digest" > tailscale.sha256; \
+    sha256sum -c tailscale.sha256; \
+    tar -xzf tailscale.tgz --strip-components=1; \
+    gosu node /out/tailscale version; \
+    gosu node /out/tailscaled --version
+COPY docker/tailscale.LICENSE /out/LICENSE
+
 FROM base AS deps
 WORKDIR /app
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml .npmrc ./
@@ -145,24 +163,24 @@ RUN cd /tmp/runner-toolchain && cargo install cargo-chef --version 0.1.73 --lock
 
 FROM rust-chef AS runner-plan
 WORKDIR /app/packages/paperclip-runner
-COPY packages/paperclip-runner/rust-toolchain.toml ./
+COPY packages/paperclip-runner/rust-toolchain.toml packages/paperclip-runner/acpx-profiles.json packages/paperclip-runner/antigravity-distributions.json ./
 COPY packages/paperclip-runner/runner ./runner
 RUN cd runner && cargo chef prepare --recipe-path /tmp/runner-recipe.json
 
 FROM rust-chef AS runner-deps
 WORKDIR /app/packages/paperclip-runner/runner
-COPY packages/paperclip-runner/rust-toolchain.toml ../
+COPY packages/paperclip-runner/rust-toolchain.toml packages/paperclip-runner/acpx-profiles.json packages/paperclip-runner/antigravity-distributions.json ../
 COPY --from=runner-plan /tmp/runner-recipe.json /tmp/runner-recipe.json
 RUN cargo chef cook --release --locked --package paperclip-runner-core --bin paperclip-runnerd --recipe-path /tmp/runner-recipe.json \
   && find . -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
 
 FROM runner-deps AS runner-build
 WORKDIR /app/packages/paperclip-runner
-COPY packages/paperclip-runner/rust-toolchain.toml ./
+COPY packages/paperclip-runner/rust-toolchain.toml packages/paperclip-runner/acpx-profiles.json packages/paperclip-runner/antigravity-distributions.json ./
 COPY packages/paperclip-runner/runner ./runner
 COPY packages/paperclip-runner/protocol ./protocol
 RUN find runner protocol -type f -exec touch -d @0 {} + \
-  && touch -d @0 rust-toolchain.toml \
+  && touch -d @0 rust-toolchain.toml acpx-profiles.json antigravity-distributions.json \
   && cargo build --release --manifest-path runner/Cargo.toml --locked -p paperclip-runner-core --bin paperclip-runnerd
 
 FROM runner-build AS build
@@ -175,22 +193,25 @@ COPY --from=deps /app /app
 COPY --exclude=opc --exclude=pnpm-lock.yaml . .
 # The frozen graph hashes these corrected patches. Do not let the full source
 # copy silently restore older bytes before provider-pack deployment.
-COPY --from=deps /app/patches/acpx@0.12.0.patch /app/patches/acpx@0.13.1.patch patches/
+COPY --from=deps /app/patches/acpx@0.22.0.patch patches/
 # The local omp ACP command needs the container's shared tool/resource roots.
 # Keep the closed host projection intact; the adapter contributes only OPC
 # capabilities, and remote callers still supply no host environment.
 COPY --from=deps /usr/bin/patch /usr/local/bin/opc-build-patch
-COPY opc/patches/omp-acpx-runtime-env.patch opc/patches/task-bound-runtime-mcp.patch opc/patches/acpx-profile-attestation.patch opc/patches/custom-acp-command-probe.patch opc/patches/harness-health-verification.patch opc/patches/unassigned-comment-wake.patch /tmp/
+COPY opc/patches/omp-acpx-runtime-env.patch opc/patches/task-bound-runtime-mcp.patch opc/patches/acpx-terminal-projection.patch opc/patches/custom-acp-command-probe.patch opc/patches/harness-health-verification.patch opc/patches/unassigned-comment-wake.patch /tmp/
 RUN opc-build-patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/omp-acpx-runtime-env.patch \
   && opc-build-patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/task-bound-runtime-mcp.patch \
-  && opc-build-patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/acpx-profile-attestation.patch \
+  && opc-build-patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/acpx-terminal-projection.patch \
   && opc-build-patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/custom-acp-command-probe.patch \
   && opc-build-patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/harness-health-verification.patch \
   && opc-build-patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/unassigned-comment-wake.patch \
-  && rm /tmp/omp-acpx-runtime-env.patch /tmp/task-bound-runtime-mcp.patch /tmp/acpx-profile-attestation.patch /tmp/custom-acp-command-probe.patch /tmp/harness-health-verification.patch /tmp/unassigned-comment-wake.patch /usr/local/bin/opc-build-patch
+  && rm /tmp/omp-acpx-runtime-env.patch /tmp/task-bound-runtime-mcp.patch /tmp/acpx-terminal-projection.patch /tmp/custom-acp-command-probe.patch /tmp/harness-health-verification.patch /tmp/unassigned-comment-wake.patch /usr/local/bin/opc-build-patch
+# Upstream now attests provider releases separately; pack identity binds the
+# actual ACPX patch bytes. Keep upstream's generated provider profiles intact.
+RUN node packages/paperclip-runner/scripts/generate-acpx-profiles.mjs --check
 RUN pnpm --filter @paperclipai/server exec vitest run src/services/issue-comment-wakeup.test.ts
 RUN find packages/paperclip-runner/runner packages/paperclip-runner/protocol -type f -exec touch -d @0 {} + \
-  && touch -d @0 packages/paperclip-runner/rust-toolchain.toml
+  && touch -d @0 packages/paperclip-runner/rust-toolchain.toml packages/paperclip-runner/acpx-profiles.json packages/paperclip-runner/antigravity-distributions.json
 # Both the browser bundle and server stamp need the exact source commit.
 # Declare it after dependency layers, before either application build.
 ARG PAPERCLIP_BUILD_COMMIT=""
@@ -243,6 +264,9 @@ RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
   && rm -rf /var/lib/apt/lists/* \
   && mkdir -p /paperclip \
   && chown node:node /paperclip
+
+COPY --from=tailscale-client /out/tailscale /out/tailscaled /usr/local/bin/
+COPY --from=tailscale-client /out/LICENSE /usr/local/share/licenses/tailscale/LICENSE
 
 COPY scripts/docker-entrypoint.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh

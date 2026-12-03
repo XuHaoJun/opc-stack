@@ -1,465 +1,287 @@
---- a/patches/acpx@0.12.0.patch
-+++ b/patches/acpx@0.12.0.patch
-@@ -43,7 +43,93 @@
-  		stdio: [
-  			"pipe",
-  			"pipe",
--@@ -3724,10 +3724,13 @@
-+@@ -3124,14 +3124,13 @@
+--- a/patches/acpx@0.22.0.patch
++++ b/patches/acpx@0.22.0.patch
+@@ -1,7 +1,6 @@
+ diff --git a/dist/queue-owner-runtime-ucHvXJ33.js b/dist/queue-owner-runtime-ucHvXJ33.js
+-index dc63642..39e5ca6 100644
+ --- a/dist/queue-owner-runtime-ucHvXJ33.js
+ +++ b/dist/queue-owner-runtime-ucHvXJ33.js
+-@@ -1869,7 +1869,7 @@ function observeAcpStream(base, options) {
++@@ -1869,7 +1869,7 @@
+  		return options.suppressReplaySessionUpdates() && isSessionUpdateNotification(message);
+  	};
+@@ -12,5 +11,5 @@
+  			elicitationRequestIds.add(requestId);
+  			return;
+-@@ -1884,16 +1884,21 @@ function observeAcpStream(base, options) {
++@@ -1884,16 +1884,21 @@
+  					const { value, done } = await reader.read();
+  					if (done) break;
+@@ -35,5 +34,89 @@
+  			const activePrompt = promptOwner ? options.bindPromptOwner(promptOwner) : void 0;
+  			const id = responseId(message);
+-@@ -2572,6 +2577,32 @@ function childProcessIsRunning(agent) {
++@@ -1965,14 +1970,12 @@
 + 	const renderedArgs = (args ?? []).map((arg) => JSON.stringify(arg)).join(" ");
 + 	return renderedArgs.length > 0 ? `${command} ${renderedArgs}` : command;
 + }
-+-function toEnvObject(env) {
-+-	if (!env || env.length === 0) return;
-+-	const merged = { ...process.env };
-+-	for (const entry of env) merged[entry.name] = entry.value;
-++function toEnvObject(env, sessionEnv, inheritProcessEnv) {
-++	const merged = buildAgentEnvironment(void 0, sessionEnv, inheritProcessEnv);
-++	if (env) for (const entry of env) merged[entry.name] = entry.value;
++-function toEnvObject(env, inheritedEnv) {
++-	if (!env?.length && !hasInheritedEnvPolicy(inheritedEnv)) return;
++-	const merged = inheritParentEnvironment(inheritedEnv);
++-	for (const entry of env ?? []) merged[entry.name] = entry.value;
+++function toEnvObject(env, terminalEnv) {
+++	const merged = terminalEnv();
+++	for (const entry of env ?? []) assignSessionEnv(merged, entry.name, entry.value);
 + 	return merged;
 + }
-+-function buildTerminalSpawnOptions(command, cwd, env, platform = process.platform) {
-+-	const resolvedEnv = toEnvObject(env);
-++function buildTerminalSpawnOptions(command, cwd, env, sessionEnv, inheritProcessEnv, platform = process.platform) {
-++	const resolvedEnv = toEnvObject(env, sessionEnv, inheritProcessEnv);
-+ 	return buildSpawnCommandOptions(command, {
-+ 		cwd,
-+ 		env: resolvedEnv,
-+@@ -3141,7 +3140,7 @@
-+ 			"pipe"
-+ 		],
-+ 		windowsHide: true
-+-	}, platform, resolvedEnv ?? process.env);
-++	}, platform, resolvedEnv);
-+ }
-+ function trimToUtf8Boundary(buffer, limit) {
-+ 	if (limit <= 0) return Buffer.alloc(0);
-+@@ -3178,6 +3177,8 @@
-+ }
-+ var TerminalManager = class {
-+ 	cwd;
-++	sessionEnv;
-++	inheritProcessEnv;
-+ 	permissionMode;
-+ 	nonInteractivePermissions;
-+ 	onOperation;
-+@@ -3187,6 +3188,8 @@
-+ 	terminals = /* @__PURE__ */ new Map();
-+ 	constructor(options) {
-+ 		this.cwd = options.cwd;
-++		this.sessionEnv = options.sessionEnv;
-++		this.inheritProcessEnv = options.inheritProcessEnv;
-+ 		this.permissionMode = options.permissionMode;
-+ 		this.nonInteractivePermissions = options.nonInteractivePermissions ?? "deny";
-+ 		this.onOperation = options.onOperation;
-+@@ -3210,7 +3213,7 @@
-+ 		try {
-+ 			if (!await this.isExecuteApproved(commandLine)) throw new PermissionDeniedError("Permission denied for terminal/create");
-+ 			const outputByteLimit = Math.max(0, Math.round(params.outputByteLimit ?? DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES));
-+-			const { proc, spawnCommand } = await spawnTerminalProcess(params, this.cwd);
-++			const { proc, spawnCommand } = await spawnTerminalProcess(params, this.cwd, this.sessionEnv, this.inheritProcessEnv);
-+ 			let resolveExit = () => {};
-+ 			const exitPromise = new Promise((resolve) => {
-+ 				resolveExit = resolve;
-+@@ -3455,24 +3458,24 @@
-+ 		while (hasLivePid(terminal.descendantPids)) await waitMs(25);
-+ 	}
-+ };
-+-async function spawnTerminalProcess(params, defaultCwd) {
-++async function spawnTerminalProcess(params, defaultCwd, sessionEnv, inheritProcessEnv) {
-+ 	const directCommand = buildTerminalSpawnCommand(params.command, params.args);
-+ 	try {
-+ 		return {
-+-			proc: await spawnAndWait(directCommand, params, defaultCwd),
-++			proc: await spawnAndWait(directCommand, params, defaultCwd, sessionEnv, inheritProcessEnv),
-+ 			spawnCommand: directCommand
-+ 		};
-+ 	} catch (error) {
-+ 		const fallbackCommand = params.args === void 0 && isNotFoundSpawnError(error) ? buildTerminalFallbackSpawnCommand(params.command, params.cwd ?? defaultCwd) : void 0;
-+ 		if (!fallbackCommand) throw error;
-+ 		return {
-+-			proc: await spawnAndWait(fallbackCommand, params, defaultCwd),
-++			proc: await spawnAndWait(fallbackCommand, params, defaultCwd, sessionEnv, inheritProcessEnv),
-+ 			spawnCommand: fallbackCommand
-+ 		};
-+ 	}
-+ }
-+-async function spawnAndWait(spawnCommand, params, defaultCwd) {
-+-	const spawnOptions = buildTerminalSpawnOptions(spawnCommand.command, params.cwd ?? defaultCwd, params.env);
-++async function spawnAndWait(spawnCommand, params, defaultCwd, sessionEnv, inheritProcessEnv) {
-++	const spawnOptions = buildTerminalSpawnOptions(spawnCommand.command, params.cwd ?? defaultCwd, params.env, sessionEnv, inheritProcessEnv);
-+ 	if (spawnCommand.killProcessGroup) spawnOptions.detached = true;
-+ 	const proc = spawn(spawnCommand.command, spawnCommand.args, spawnOptions);
-+ 	await waitForSpawn(proc);
-+@@ -3724,10 +3727,13 @@
-  		},
-  		terminal: params.terminal
-  	};
-@@ -59,7 +145,16 @@
-  	};
-  }
-  function isDevinRequestDiagnosticsMethod(method) {
--@@ -3957,9 +3960,26 @@
-+@@ -3878,6 +3884,8 @@
-+ 		});
-+ 		this.terminalManager = new TerminalManager({
-+ 			cwd: this.options.cwd,
-++			sessionEnv: this.options.sessionOptions?.env,
-++			inheritProcessEnv: this.options.inheritProcessEnv,
-+ 			permissionMode: this.options.permissionMode,
-+ 			nonInteractivePermissions: this.options.nonInteractivePermissions,
-+ 			onOperation: (operation) => {
-+@@ -3957,9 +3965,26 @@
-  		this.lastAgentExit = void 0;
-  		this.lastKnownPid = child.pid ?? void 0;
-  		this.attachAgentLifecycleObservers(child);
-@@ -86,7 +181,7 @@
-  			if (!this.options.verbose) return;
-  			process.stderr.write(chunk);
-  		});
--@@ -3994,7 +4014,7 @@
-+@@ -3994,7 +4019,7 @@
-  			geminiAcp: isGeminiAcpCommand(spawnCommand, args),
-  			copilotAcp: isCopilotAcpCommand(spawnCommand, args),
-  			claudeAcp: isClaudeAcpCommand(spawnCommand, args),
-@@ -105,7 +200,7 @@
-  			throw error;
-  		}
-  	}
--@@ -6070,6 +6093,27 @@
-+@@ -6070,6 +6098,27 @@
-  //#region src/runtime/engine/prompt-turn.ts
-  const SESSION_REPLY_IDLE_MS = 1e3;
-  const SESSION_REPLY_DRAIN_TIMEOUT_MS = 5e3;
-@@ -133,7 +228,7 @@
-  async function runPromptTurn(params) {
-  	try {
-  		const promptPromise = params.client.prompt(params.sessionId, params.prompt);
--@@ -6079,6 +6123,20 @@
-+@@ -6079,6 +6128,20 @@
-  			idleMs: SESSION_REPLY_IDLE_MS,
-  			timeoutMs: SESSION_REPLY_DRAIN_TIMEOUT_MS
-  		}).catch(() => {});
-
---- a/patches/acpx@0.13.1.patch
-+++ b/patches/acpx@0.13.1.patch
-@@ -266,7 +266,93 @@
-  }
-  //#endregion
-  //#region src/acp/session-control-errors.ts
--@@ -3961,10 +4052,13 @@
-+@@ -3347,14 +3363,12 @@
-+ 	const renderedArgs = (args ?? []).map((arg) => JSON.stringify(arg)).join(" ");
-+ 	return renderedArgs.length > 0 ? `${command} ${renderedArgs}` : command;
-+ }
-+-function toEnvObject(env) {
-+-	if (!env || env.length === 0) return;
-+-	const merged = { ...process.env };
-+-	for (const entry of env) merged[entry.name] = entry.value;
-++function toEnvObject(env, sessionEnv, spawnEnvironment) {
-++	const merged = buildAgentEnvironment(void 0, sessionEnv, spawnEnvironment);
-++	if (env) for (const entry of env) merged[entry.name] = entry.value;
-+ 	return merged;
-+ }
-+-function buildTerminalSpawnOptions(command, cwd, env, platform = process.platform) {
-+-	const resolvedEnv = toEnvObject(env);
++-function buildTerminalSpawnOptions(command, cwd, env, platform = process.platform, inheritedEnv) {
++-	const resolvedEnv = toEnvObject(env, inheritedEnv);
 ++function buildTerminalSpawnOptions(command, cwd, resolvedEnv, platform = process.platform) {
 + 	return buildSpawnCommandOptions(command, {
 + 		cwd,
 + 		env: resolvedEnv,
-+@@ -3364,7 +3378,7 @@
++@@ -1982,7 +1985,7 @@
 + 			"pipe"
 + 		],
 + 		windowsHide: true
-+-	}, platform, resolvedEnv ?? process.env);
-++	}, platform, resolvedEnv);
++-	}, platform, resolvedEnv ?? process.env, cwd);
+++	}, platform, resolvedEnv, cwd);
 + }
-+ function trimToUtf8Boundary(buffer, limit) {
-+ 	if (limit <= 0) return Buffer.alloc(0);
-+@@ -3401,6 +3415,8 @@
-+ }
++ function readTerminalOutputCeiling() {
++ 	const raw = process.env.ACPX_TERMINAL_MAX_OUTPUT_BYTES?.trim();
++@@ -2021,7 +2024,7 @@
++ function onStreamError() {}
 + var TerminalManager = class {
 + 	cwd;
-++	sessionEnv;
-++	spawnEnvironment;
++-	inheritedEnv;
+++	terminalEnv;
 + 	permissionMode;
 + 	nonInteractivePermissions;
 + 	onOperation;
-+@@ -3411,6 +3427,8 @@
-+ 	terminals = /* @__PURE__ */ new Map();
++@@ -2035,7 +2038,7 @@
 + 	constructor(options) {
++ 		this.outputCeilingBytes = readTerminalOutputCeiling();
 + 		this.cwd = options.cwd;
-++		this.sessionEnv = options.sessionEnv;
-++		this.spawnEnvironment = options.spawnEnvironment;
++-		this.inheritedEnv = options.inheritedEnv;
+++		this.terminalEnv = options.terminalEnv;
 + 		this.permissionMode = options.permissionMode;
 + 		this.nonInteractivePermissions = options.nonInteractivePermissions ?? "deny";
 + 		this.onOperation = options.onOperation;
-+@@ -3435,7 +3453,7 @@
-+ 		try {
-+ 			if (!await this.isExecuteApproved(commandLine)) throw new PermissionDeniedError("Permission denied for terminal/create");
-+ 			const outputByteLimit = Math.max(0, Math.round(params.outputByteLimit ?? DEFAULT_TERMINAL_OUTPUT_LIMIT_BYTES));
-+-			const { proc, spawnCommand } = await spawnTerminalProcess(params, this.cwd);
-++			const { proc, spawnCommand } = await spawnTerminalProcess(params, this.cwd, this.sessionEnv, this.spawnEnvironment);
++@@ -2074,7 +2077,7 @@
++ 			const outputByteLimit = resolveTerminalOutputLimit(params.outputByteLimit, this.outputCeilingBytes);
++ 			const { proc, spawnCommand } = await spawnTerminalProcess(params, {
++ 				cwd: this.cwd,
++-				inheritedEnv: this.inheritedEnv
+++				terminalEnv: this.terminalEnv
++ 			}, authority);
 + 			let resolveExit = () => {};
 + 			const exitPromise = new Promise((resolve) => {
-+ 				resolveExit = resolve;
-+@@ -3681,24 +3699,25 @@
-+ 		while (hasLivePid(terminal.descendantPids)) await waitMs(25);
++@@ -2343,23 +2346,24 @@
 + 	}
 + };
-+-async function spawnTerminalProcess(params, defaultCwd) {
-++async function spawnTerminalProcess(params, defaultCwd, sessionEnv, spawnEnvironment) {
-++	const env = toEnvObject(params.env, sessionEnv, spawnEnvironment);
++ async function spawnTerminalProcess(params, context, authority) {
+++	const env = toEnvObject(params.env, context.terminalEnv);
 + 	const directCommand = buildTerminalSpawnCommand(params.command, params.args);
 + 	try {
 + 		return {
-+-			proc: await spawnAndWait(directCommand, params, defaultCwd),
-++			proc: await spawnAndWait(directCommand, params, defaultCwd, env),
++-			proc: await spawnAndWait(directCommand, params, context, authority),
+++			proc: await spawnAndWait(directCommand, params, context, authority, env),
 + 			spawnCommand: directCommand
 + 		};
 + 	} catch (error) {
-+ 		const fallbackCommand = params.args === void 0 && isNotFoundSpawnError(error) ? buildTerminalFallbackSpawnCommand(params.command, params.cwd ?? defaultCwd) : void 0;
++ 		const fallbackCommand = params.args === void 0 && isNotFoundSpawnError(error) ? buildTerminalFallbackSpawnCommand(params.command, params.cwd ?? context.cwd) : void 0;
 + 		if (!fallbackCommand) throw error;
 + 		return {
-+-			proc: await spawnAndWait(fallbackCommand, params, defaultCwd),
-++			proc: await spawnAndWait(fallbackCommand, params, defaultCwd, env),
++-			proc: await spawnAndWait(fallbackCommand, params, context, authority),
+++			proc: await spawnAndWait(fallbackCommand, params, context, authority, env),
 + 			spawnCommand: fallbackCommand
 + 		};
 + 	}
 + }
-+-async function spawnAndWait(spawnCommand, params, defaultCwd) {
-+-	const spawnOptions = buildTerminalSpawnOptions(spawnCommand.command, params.cwd ?? defaultCwd, params.env);
-++async function spawnAndWait(spawnCommand, params, defaultCwd, env) {
-++	const spawnOptions = buildTerminalSpawnOptions(spawnCommand.command, params.cwd ?? defaultCwd, env);
-+ 	if (spawnCommand.killProcessGroup) spawnOptions.detached = true;
++-async function spawnAndWait(spawnCommand, params, context, authority) {
++-	const spawnOptions = buildTerminalSpawnOptions(spawnCommand.command, params.cwd ?? context.cwd, params.env, process.platform, context.inheritedEnv);
+++async function spawnAndWait(spawnCommand, params, context, authority, env) {
+++	const spawnOptions = buildTerminalSpawnOptions(spawnCommand.command, params.cwd ?? context.cwd, env);
++ 	if (process.platform !== "win32") spawnOptions.detached = true;
++ 	assertControlAuthority(authority);
 + 	const proc = spawn(spawnCommand.command, spawnCommand.args, spawnOptions);
-+ 	await waitForSpawn(proc);
-+@@ -3961,10 +4055,13 @@
-  			...params.elicitationModes.includes("url") ? { url: {} } : {}
-  		} } : {}
-  	};
-@@ -282,7 +368,7 @@
-  	};
-  }
-  function hasResponseField(response, field) {
--@@ -4067,6 +4161,27 @@
-+@@ -4067,6 +4164,27 @@
-  		} })
-  	};
-  }
-@@ -310,7 +396,7 @@
-  var AcpClient = class {
++@@ -2572,6 +2576,32 @@
+  function cancelledPermissionResponse() {
+  	return { outcome: { outcome: "cancelled" } };
+@@ -68,5 +151,5 @@
   	options;
   	connection;
--@@ -4105,7 +4220,9 @@
-+@@ -4105,7 +4223,9 @@
-  			cwd: asAbsoluteCwd(options.cwd),
+-@@ -2615,7 +2646,9 @@ var AcpClient = class {
++@@ -2615,7 +2645,9 @@
+  			agentProcessEnvBlock: snapshotEnvNames("agentProcessEnvBlock", options.agentProcessEnvBlock),
   			authPolicy: options.authPolicy ?? "skip",
-  			permissionPolicy: snapshotPermissionPolicy(options.permissionPolicy),
-@@ -321,7 +407,16 @@
-  		};
+@@ -79,5 +162,17 @@
   		this.eventHandlers = {
   			onAcpMessage: this.options.onAcpMessage,
--@@ -4216,9 +4333,21 @@
-+@@ -4124,6 +4169,8 @@
+-@@ -2764,12 +2797,12 @@ var AcpClient = class {
++@@ -2634,7 +2666,10 @@
 + 		});
 + 		this.terminalManager = new TerminalManager({
 + 			cwd: this.options.cwd,
-++			sessionEnv: this.options.sessionOptions?.env,
-++			spawnEnvironment: this.options.spawnEnvironment,
++-			inheritedEnv: this.inheritedEnvPolicy(),
+++			// Match the run's environment without adding provider auth credentials.
+++			terminalEnv: this.options.terminalEnvironment
+++				? () => ({ ...this.options.terminalEnvironment() })
+++				: () => buildAgentEnvironment(void 0, this.options.sessionOptions?.env, this.options.agentProcessEnv, this.inheritedEnvPolicy()),
 + 			permissionMode: this.options.permissionMode,
 + 			nonInteractivePermissions: this.options.nonInteractivePermissions,
 + 			onOperation: (operation) => {
-+@@ -4216,9 +4338,21 @@
-  		this.lastAgentExit = void 0;
-  		this.lastKnownPid = child.pid ?? void 0;
-  		this.attachAgentLifecycleObservers(child);
-@@ -343,7 +438,7 @@
-  			if (!this.options.verbose) return;
-  			process.stderr.write(chunk);
-  		});
--@@ -4226,6 +4355,7 @@
-+@@ -4226,6 +4360,7 @@
-  		const output = Readable.toWeb(child.stdout);
-  		const stream = this.createTappedStream(createNdJsonMessageStream(this.options.agentCommand, input, output));
-  		const connection = this.createConnection(stream, launch);
-@@ -351,7 +446,7 @@
-  		connection.signal.addEventListener("abort", () => {
-  			this.recordAgentExit("connection_close", child.exitCode ?? null, child.signalCode ?? null);
-  		}, { once: true });
--@@ -4253,7 +4383,12 @@
-+@@ -4253,7 +4388,12 @@
-  			geminiAcp: isGeminiAcpCommand(spawnCommand, args),
-  			copilotAcp: isCopilotAcpCommand(spawnCommand, args),
-  			claudeAcp: isClaudeAcpCommand(spawnCommand, args),
-@@ -365,7 +460,7 @@
-  		};
-  	}
-  	logAgentLaunch(plan) {
--@@ -4279,10 +4414,17 @@
-+@@ -4279,10 +4419,17 @@
-  	}
-  	async spawnAgentProcess(plan) {
-  		const spawnCommand = buildAgentSpawnCommand(plan.spawnCommand, plan.args, process.platform, plan.spawnOptions.env);
-@@ -385,7 +480,7 @@
-  		try {
-  			await waitForSpawn$1(spawnedChild);
++@@ -2764,12 +2799,12 @@
+  			this.rejectPendingConnectionRequests(error);
+  			connection?.close(error);
+@@ -94,5 +189,5 @@
+  		const onConnectionClose = () => {
+  			this.handleAgentDisconnect(child, "connection_close", child.exitCode ?? null, child.signalCode ?? null);
+-@@ -2876,10 +2909,15 @@ var AcpClient = class {
++@@ -2876,10 +2911,15 @@
+  		assertControlAuthority(authority);
+  		let spawnedChild;
+@@ -112,5 +207,5 @@
   		} catch (error) {
--@@ -4293,10 +4435,10 @@
-+@@ -4293,10 +4440,10 @@
-  	createConnection(stream, launch) {
-  		const app = client({ name: "acpx" }).onNotification(methods.client.session.update, async ({ params }) => {
-  			await this.handleSessionUpdate(params);
-@@ -399,7 +494,7 @@
-  		}).onRequest(methods.client.fs.readTextFile, async ({ params }) => {
-  			return await this.handleReadTextFile(params);
-  		}).onRequest(methods.client.fs.writeTextFile, async ({ params }) => {
--@@ -4312,6 +4454,11 @@
-+@@ -4312,6 +4459,11 @@
-  		}).onRequest(methods.client.terminal.release, async ({ params }) => {
-  			return await this.handleReleaseTerminal(params);
+  			const spawnError = new AgentSpawnError(this.options.agentCommand, error, {
+-@@ -3004,6 +3042,9 @@ var AcpClient = class {
++@@ -3004,6 +3044,9 @@
+  		}).onRequest(methods.client.elicitation.create, async ({ params, requestId, signal }) => {
+  			return await this.handleElicitationRequest(params, requestId, signal);
+@@ -122,5 +217,5 @@
+  			return await this.handleReadTextFile(params, signal);
   		});
-@@ -411,7 +506,7 @@
-  		if (launch.devinAcp) app.onRequest("_cognition.ai/request_diagnostics", (params) => {
-  			return params && typeof params === "object" && !Array.isArray(params) ? params : {};
-  		}, async () => ({}));
--@@ -4333,12 +4480,12 @@
-+@@ -4333,12 +4485,12 @@
-  	async initializeProtocolConnection(connection, launch) {
-  		const initializePromise = connection.initialize({
-  			protocolVersion: PROTOCOL_VERSION,
-@@ -426,7 +521,7 @@
-  			clientInfo: resolveClientInfo(launch.devinAcp)
-  		});
-  		const initialized = launch.geminiAcp ? await withTimeout(initializePromise, resolveGeminiAcpStartupTimeoutMs()) : await initializePromise;
--@@ -4358,6 +4505,49 @@
-+@@ -4358,6 +4510,49 @@
+-@@ -3061,7 +3102,37 @@ var AcpClient = class {
++@@ -3061,7 +3104,37 @@
   		throw normalizedError;
   	}
-  	createTappedStream(base) {
-@@ -476,7 +571,7 @@
-  		const onAcpMessage = () => this.eventHandlers.onAcpMessage;
-  		const onAcpOutputMessage = () => this.eventHandlers.onAcpOutputMessage;
-  		const elicitationRequestIds = /* @__PURE__ */ new Set();
--@@ -4367,8 +4557,12 @@
-+@@ -4367,8 +4562,12 @@
-  		const shouldSuppressInboundReplaySessionUpdate = (message) => {
-  			return this.suppressReplaySessionUpdateMessages && isSessionUpdateNotification(message);
+@@ -160,5 +255,5 @@
+  				this.eventHandlers.onAcpOutputMessage?.(direction, message);
+  				this.eventHandlers.onAcpMessage?.(direction, message);
+-@@ -3278,6 +3349,13 @@ var AcpClient = class {
++@@ -3278,6 +3351,13 @@
+  		});
+  		return resolveRequestedModelId(params);
+@@ -174,5 +269,5 @@
+  		const connection = this.getConnection();
+  		return normalizeConfigOptionAcknowledgement(await this.runConnectionRequest(() => connection.agent.request(methods.agent.session.setConfigOption, {
+-@@ -3649,6 +3727,89 @@ var AcpClient = class {
++@@ -3649,6 +3729,89 @@
+  	hasPermissionOwner(sessionId) {
+  		return !this.pendingPromptOwners.some((owner) => owner.permissionHandler !== void 0) || this.pendingPromptOwners.some((owner) => owner.sessionId === sessionId);
+@@ -265,8 +360,7 @@
+  		if ("response" in resolved) return resolved.response;
+ diff --git a/dist/runtime.d.ts b/dist/runtime.d.ts
+-index 861fc88..da53821 100644
+ --- a/dist/runtime.d.ts
+ +++ b/dist/runtime.d.ts
+-@@ -3,6 +3,7 @@ import { C as PermissionMode, D as PromptInput, E as SessionRecord, S as NonInte
++@@ -3,6 +3,7 @@
+  import { n as AcpControlAuthority, t as AcpClient } from "./client-BqZW_W14.js";
+  import { z } from "zod";
+@@ -276,5 +370,5 @@
+  type RequestedModelUnsupportedErrorCode = typeof REQUESTED_MODEL_UNSUPPORTED_ERROR_CODE;
+  export declare const REQUESTED_MODEL_UNSUPPORTED_REASONS: readonly ["missing-capability", "unadvertised-model"];
+-@@ -267,6 +268,11 @@ type AcpRuntimeEvent = {
++@@ -267,6 +268,11 @@
+     * Replace the displayed plan when present, including clearing it for [].
+     */
+@@ -288,5 +382,5 @@
+    type: "tool_call";
+    text: string;
+-@@ -279,6 +285,11 @@ type AcpRuntimeEvent = {
++@@ -279,6 +285,11 @@
+    rawInput?: unknown;
+    rawOutput?: unknown;
+@@ -300,5 +394,14 @@
+  /**
+   * Compatibility terminal event emitted by runTurn(...). startTurn(...).events
+-@@ -472,6 +483,24 @@ type AcpRuntimeOptions = {
++@@ -422,6 +433,8 @@
++    * Explicit grants and overlays still apply.
++    */
++   agentProcessEnvBlock?: readonly string[];
+++  /** Full run-owned environment for terminal callbacks, resolved for every spawn. No ambient values are merged. */
+++  terminalEnvironment?: () => Readonly<Record<string, string>>;
++   sessionStore: AcpSessionStore;
++   agentRegistry: AcpAgentRegistry;
++   /**
++@@ -472,6 +485,24 @@
+     * sandbox for the agent's own process access. The setting is not persisted.
+     */
+@@ -326,8 +429,7 @@
+    stateDir: string;
+ diff --git a/dist/runtime.js b/dist/runtime.js
+-index 006b80c..1b08b54 100644
+ --- a/dist/runtime.js
+ +++ b/dist/runtime.js
+-@@ -192,7 +192,7 @@ function resolveTextChunk(params) {
++@@ -192,7 +192,7 @@
+  		const contentType = asTrimmedString(contentRaw.type);
+  		if (contentType && contentType !== "text") return null;
+@@ -338,5 +440,5 @@
+  			text,
+  			stream: params.stream,
+-@@ -201,7 +201,7 @@ function resolveTextChunk(params) {
++@@ -201,7 +201,7 @@
   		};
-@@ -490,7 +585,7 @@
-  			if (requestId !== void 0) {
-  				elicitationRequestIds.add(requestId);
-  				return;
--@@ -4379,6 +4573,7 @@
-+@@ -4379,6 +4578,7 @@
-  			}
-  		};
-  		return {
-@@ -528,7 +623,7 @@
-  				const promptOwner = promptRequestOwner(message);
-  				if (promptOwner) bindPromptOwner(promptOwner);
-  				const id = responseId(message);
--@@ -4403,10 +4609,20 @@
-+@@ -4403,10 +4614,20 @@
-  					onAcpOutputMessage()?.("outbound", message);
-  					onAcpMessage()?.("outbound", message);
-  				}
-@@ -549,7 +644,7 @@
-  					writer.releaseLock();
-  				}
-  			} })
--@@ -4422,7 +4638,10 @@
-+@@ -4422,7 +4643,10 @@
-  			const createPromise = this.runConnectionRequest(() => connection.newSession({
-  				cwd: sessionCwd,
-  				mcpServers: this.options.mcpServers ?? [],
-@@ -600,7 +695,7 @@
-  			return response;
-  		} catch (error) {
-  			return this.throwSessionModelError("session/set_config_option", modelId, error);
--@@ -4864,7 +5087,7 @@
-+@@ -4864,7 +5092,7 @@
   	}
-  	selectAuthMethod(methods) {
-  		for (const method of methods) {
-@@ -609,7 +704,7 @@
-  			if (envCredential) return {
-  				methodId: method.id,
-  				credential: envCredential,
--@@ -4890,7 +5113,7 @@
-+@@ -4890,7 +5118,7 @@
-  	}
-  	readAgentSpecificEnvCredential(methodId) {
-  		if (!this.isGrokBuildAcpCommand() || methodId !== "xai.api_key") return;
-@@ -618,7 +713,7 @@
-  		return typeof value === "string" && value.trim().length > 0 ? value : void 0;
-  	}
-  	selectAgentManagedAuthMethod(methodId) {
--@@ -4915,9 +5138,9 @@
-+@@ -4915,9 +5143,9 @@
-  		await connection.authenticate({ methodId: selected.methodId });
-  		this.log(`authenticated with method ${selected.methodId} (${selected.source})`);
-  	}
-@@ -630,7 +725,7 @@
-  		if (hostResponse) return hostResponse;
-  		const { response, recorded } = await this.resolvePermissionRequestFromMode(params);
-  		if (!recorded) {
--@@ -4926,14 +5149,81 @@
-+@@ -4926,14 +5154,81 @@
-  		}
-  		return response;
-  	}
-@@ -714,7 +809,7 @@
-  		})).then((response) => ({
-  			kind: "response",
-  			response
--@@ -4970,7 +5260,7 @@
-+@@ -4970,7 +5265,7 @@
-  	isElicitationSessionCancelling(sessionId) {
-  		return this.closing || this.cancellingSessionIds.has(sessionId);
-  	}
-@@ -723,7 +818,7 @@
-  		if (!this.options.onPermissionRequest) return;
-  		const signal = this.cancellationSignalForSession(params.sessionId);
-  		try {
--@@ -4978,7 +5268,7 @@
-+@@ -4978,7 +5273,7 @@
-  				sessionId: params.sessionId,
-  				raw: params,
-  				inferredKind: inferToolKind(params)
-@@ -732,7 +827,7 @@
-  			return this.hostPermissionDecisionResponse(params, signal, decision);
-  		} catch (error) {
-  			return this.hostPermissionErrorResponse(params, signal, error);
--@@ -5028,6 +5318,12 @@
-+@@ -5028,6 +5323,12 @@
-  	attachAgentLifecycleObservers(child) {
-  		child.once("exit", (exitCode, signal) => {
-  			this.recordAgentExit("process_exit", exitCode, signal);
-@@ -773,7 +868,7 @@
-  	};
+@@ -347,5 +449,5 @@
+  		type: "text_delta",
+  		text,
+-@@ -350,6 +350,7 @@ function assignForwardedToolPayload(event, payload) {
++@@ -350,6 +350,7 @@
+  	if (Object.prototype.hasOwnProperty.call(snapshot, "rawInput")) event.rawInput = snapshot.rawInput;
+  	if (Object.prototype.hasOwnProperty.call(snapshot, "rawOutput")) event.rawOutput = snapshot.rawOutput;
+@@ -355,5 +457,5 @@
+  function runtimeEventFromMessage(message) {
+  	if (!isRecord(message)) return null;
+-@@ -397,11 +398,12 @@ function usageUpdateEvent(payload) {
++@@ -397,11 +398,12 @@
+  		used,
+  		size,
+@@ -370,5 +472,5 @@
+  		type: "status",
+  		text: used != null && size != null ? `usage updated: ${used}/${size}` : "usage updated",
+-@@ -409,7 +411,8 @@ function buildUsageUpdateEvent(parts) {
++@@ -409,7 +411,8 @@
+  		...used != null ? { used } : {},
+  		...size != null ? { size } : {},
+@@ -380,5 +482,5 @@
   }
-  function cloneUsageCost(cost) {
--@@ -5771,10 +6072,20 @@
-+@@ -5771,10 +6077,20 @@
-  	trimConversationForRuntime(conversation);
-  	return acpx;
+  function availableCommandsUpdateEvent(payload) {
+-@@ -483,7 +486,8 @@ function statusUpdateEvent(tag, payload) {
++@@ -483,7 +486,8 @@
+  	return {
+  		type: "status",
+@@ -390,8 +492,9 @@
   }
-@@ -832,7 +927,7 @@
-  			client: params.client,
-  			record: params.record,
-  			sessionId: params.sessionId,
--@@ -6435,6 +6749,27 @@
-+@@ -6435,6 +6754,27 @@
-  //#region src/runtime/engine/prompt-turn.ts
-  const SESSION_REPLY_IDLE_MS = 1e3;
-  const SESSION_REPLY_DRAIN_TIMEOUT_MS = 5e3;
-@@ -860,7 +955,7 @@
-  async function runPromptTurn(params) {
-  	try {
-  		const promptPromise = params.client.prompt(params.sessionId, params.prompt, params.onPromptRequestStarted, params.onElicitation);
--@@ -6444,7 +6779,23 @@
-+@@ -6444,7 +6784,23 @@
-  			idleMs: SESSION_REPLY_IDLE_MS,
-  			timeoutMs: SESSION_REPLY_DRAIN_TIMEOUT_MS
-  		}).catch(() => {});
+  function clientOperationEvent(payload) {
+-@@ -950,6 +954,12 @@ var AcpRuntimeManager = class {
++@@ -950,6 +954,13 @@
+  			agentProcessEnv: this.options.agentProcessEnv,
+  			agentProcessEnvAllow: this.options.agentProcessEnvAllow,
+  			agentProcessEnvBlock: this.options.agentProcessEnvBlock,
+++			terminalEnvironment: this.options.terminalEnvironment,
+ +			spawnAgent: this.options.spawnAgent,
+ +			clientCapabilities: this.options.clientCapabilities,
+@@ -403,5 +506,5 @@
+  				...options.processLifecycle,
+  				onBeforeSpawn: async (launch) => {
+-@@ -1842,7 +1852,11 @@ var AcpRuntimeManager = class {
++@@ -1842,7 +1853,11 @@
+  			setSessionConfigOption: async (configId, value, authority) => {
+  				return (await task.state.activeController.setResolvedSessionConfigOption(configId, value, authority)).response;
+@@ -416,5 +519,5 @@
+  	}
+  	async waitForRuntimeControlSession(task, turn) {
+-@@ -2100,6 +2114,16 @@ var AcpRuntimeManager = class {
++@@ -2100,6 +2115,16 @@
+  			resolve: (connectedRecord) => resolveSupportedConfigOptionId(connectedRecord, key)
+  		} }, authority);
+@@ -433,5 +536,5 @@
+  		await this.activeControllers.get(handle.acpxRecordId ?? handle.sessionKey)?.requestCancelActivePrompt();
+  	}
+-@@ -2779,6 +2803,14 @@ var AcpxRuntime = class {
++@@ -2779,6 +2804,14 @@
+  		const { handle, state } = this.resolveManagerHandle(input.handle);
+  		return await (await this.getManager()).setConfigOption(handle, input.key, input.value, state.mode, input);

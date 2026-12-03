@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // This process is spawned by acpx's real terminal callback, never by the driver.
 import assert from 'node:assert/strict';
+import {dirname, join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 const [mode, agentId, companyId, runId, canonicalOrigin, library] = process.argv.slice(2);
 let stage = 'server-authority-isolation';
 let httpStatus = null;
@@ -30,6 +32,11 @@ try {
     assert.equal(process.env.OPC_TERMINAL_BLANK, '', 'blank overlay not preserved');
   } else {
     assert.equal(process.env.OPC_TERMINAL_BLANK, 'base', 'base environment mutated');
+  }
+  if (library.startsWith('provider-pack/')) {
+    const home = dirname(fileURLToPath(import.meta.url));
+    assert.equal(process.env.HOME, home, 'provider terminal did not use its sandbox home');
+    assert.equal(process.env.XDG_CONFIG_HOME, join(home, 'provider-config'), 'provider terminal did not use its sandbox config');
   }
   stage = 'real-api-request';
   const response = await fetch(new URL('/api/agents/me', base), {

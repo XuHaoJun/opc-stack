@@ -246,15 +246,21 @@ mkdir -p "$p/scripts" "$p/server" "$p/ui" "$p/packages/db/src/migrations" \
     "$p/packages/paperclip-runner" "$fx/patches/paperclip/patches"
 printf 'x\n' > "$p/package.json"
 printf 'lock\n' > "$p/pnpm-lock.yaml"
+printf 'workspace\n' > "$p/pnpm-workspace.yaml"
+mkdir -p "$p/docker"
+printf 'license\n' > "$p/docker/tailscale.LICENSE"
+printf '{}\n' > "$p/packages/paperclip-runner/acpx-profiles.json"
+printf '{}\n' > "$p/packages/paperclip-runner/antigravity-distributions.json"
 printf 'x\n' > "$p/scripts/docker-entrypoint.sh"
 printf 'x\n' > "$p/server/keep"; printf 'x\n' > "$p/ui/keep"
 printf 'FROM scratch\n' > "$p/Dockerfile"
 printf 'CREATE TABLE a();\n' > "$p/packages/db/src/migrations/0001_a.sql"
 printf 'export const config = {};\n' > "$p/packages/adapters/claude-local/src/server/acp.ts"
 printf 'export const runtimeTools = true;\n' > "$p/server/src/services/heartbeat.ts"
-printf 'digest\n' > "$p/packages/paperclip-runner/attestation.json"
 printf 'probe\n' > "$p/packages/adapters/claude-local/src/server/probe.ts"
 printf 'harness\n' > "$p/server/src/services/harness.ts"
+printf 'unassigned\n' > "$p/server/src/services/comment-wake.ts"
+printf 'terminal\n' > "$p/packages/paperclip-runner/terminal.ts"
 cat > "$fx/patches/paperclip/patches/omp-acpx-runtime-env.patch" <<'EOF'
 --- a/packages/adapters/claude-local/src/server/acp.ts
 +++ b/packages/adapters/claude-local/src/server/acp.ts
@@ -268,13 +274,6 @@ cat > "$fx/patches/paperclip/patches/task-bound-runtime-mcp.patch" <<'EOF'
 @@ -1 +1,2 @@
  export const runtimeTools = true;
 +export const scoped = true;
-EOF
-cat > "$fx/patches/paperclip/patches/acpx-profile-attestation.patch" <<'EOF'
---- a/packages/paperclip-runner/attestation.json
-+++ b/packages/paperclip-runner/attestation.json
-@@ -1 +1,2 @@
- digest
-+updated-digest
 EOF
 cat > "$fx/patches/paperclip/patches/custom-acp-command-probe.patch" <<'EOF'
 --- a/packages/adapters/claude-local/src/server/probe.ts
@@ -290,11 +289,25 @@ cat > "$fx/patches/paperclip/patches/harness-health-verification.patch" <<'EOF'
  harness
 +accept-health
 EOF
+cat > "$fx/patches/paperclip/patches/unassigned-comment-wake.patch" <<'EOF'
+--- a/server/src/services/comment-wake.ts
++++ b/server/src/services/comment-wake.ts
+@@ -1 +1,2 @@
+ unassigned
++wake-previous-assignee
+EOF
+cat > "$fx/patches/paperclip/patches/acpx-terminal-projection.patch" <<'EOF'
+--- a/packages/paperclip-runner/terminal.ts
++++ b/packages/paperclip-runner/terminal.ts
+@@ -1 +1,2 @@
+ terminal
++closed-projection
+EOF
 mkdir -p "$p/patches"
-printf 'package-env\n' > "$p/patches/acpx@0.12.0.patch"
+printf 'package-env\n' > "$p/patches/acpx@0.22.0.patch"
 cat > "$fx/patches/paperclip/patches/acpx-terminal-env.patch" <<'EOF'
---- a/patches/acpx@0.12.0.patch
-+++ b/patches/acpx@0.12.0.patch
+--- a/patches/acpx@0.22.0.patch
++++ b/patches/acpx@0.22.0.patch
 @@ -1 +1,2 @@
  package-env
 +scoped-terminal-env
@@ -305,18 +318,27 @@ git_tag "$p" v1.1.0
 git -C "$p" checkout -q v1.0.0
 run paperclip v1.1.0
 expect_rc 0 "paperclip overlays apply"
-for overlay in omp-acpx-runtime-env task-bound-runtime-mcp acpx-terminal-env; do
+git -C "$p" checkout -q v1.0.0
+rm "$p/packages/paperclip-runner/antigravity-distributions.json"
+git_tag "$p" runner-manifest-missing
+git -C "$p" checkout -q v1.0.0
+run paperclip runner-manifest-missing
+expect_rc 1 "paperclip runner manifest required by Docker COPY"
+expect_out "build input GONE at runner-manifest-missing: packages/paperclip-runner/antigravity-distributions.json" "paperclip runner manifest required by Docker COPY"
+for overlay in omp-acpx-runtime-env task-bound-runtime-mcp acpx-terminal-env acpx-terminal-projection custom-acp-command-probe harness-health-verification unassigned-comment-wake; do
     git -C "$p" checkout -q v1.0.0
     if [ "$overlay" = task-bound-runtime-mcp ]; then
         printf 'export const runtimeTools = false;\n' > "$p/server/src/services/heartbeat.ts"
-    elif [ "$overlay" = acpx-profile-attestation ]; then
-        printf 'changed\n' > "$p/packages/paperclip-runner/attestation.json"
+    elif [ "$overlay" = unassigned-comment-wake ]; then
+        printf 'changed\n' > "$p/server/src/services/comment-wake.ts"
     elif [ "$overlay" = custom-acp-command-probe ]; then
         printf 'changed\n' > "$p/packages/adapters/claude-local/src/server/probe.ts"
     elif [ "$overlay" = harness-health-verification ]; then
         printf 'changed\n' > "$p/server/src/services/harness.ts"
     elif [ "$overlay" = acpx-terminal-env ]; then
-        printf 'package-env changed\n' > "$p/patches/acpx@0.12.0.patch"
+        printf 'package-env changed\n' > "$p/patches/acpx@0.22.0.patch"
+    elif [ "$overlay" = acpx-terminal-projection ]; then
+        printf 'changed\n' > "$p/packages/paperclip-runner/terminal.ts"
     else
         printf 'export const config = {changed: true};\n' > "$p/packages/adapters/claude-local/src/server/acp.ts"
     fi

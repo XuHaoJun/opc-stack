@@ -1,15 +1,14 @@
 --- a/server/src/services/agent-harness-verification.ts
 +++ b/server/src/services/agent-harness-verification.ts
-@@ -15,8 +15,12 @@
- import type { LifecycleAgent } from "../modules/agent-lifecycle/index.js";
+@@ -48,9 +48,11 @@
+ }
  
  export function assertHarnessTestPassed(result: AdapterEnvironmentTestResult) {
-+  // OPC overlay: non-Claude adapters (hermes_gateway and other remote
-+  // harnesses) report success through their own *_health_ok probe; requiring a
-+  // Claude hello probe here would pause every such agent at creation.
++  // OPC: a non-Claude adapter can verify its own remote harness.
    const verified = result.checks.some(check => check.level === "info" &&
--    (/hello_probe_(passed|succeeded)$/.test(check.code) || check.code === "ai_connection_api_key_reverified" || check.code === "copilot_metadata_verified"));
-+    (/hello_probe_(passed|succeeded)$/.test(check.code) || check.code === "ai_connection_api_key_reverified" || check.code === "copilot_metadata_verified"
+     (/hello_probe_(passed|succeeded)$/.test(check.code) || check.code === "ai_connection_api_key_reverified" || check.code === "copilot_metadata_verified"
+-      || (result.adapterType === "paperclip_runner" && check.code === "cursor_cloud_account_ready")));
++      || (result.adapterType === "paperclip_runner" && check.code === "cursor_cloud_account_ready")
 +      || /_health_ok$/.test(check.code)));
    const authenticationFailed = result.checks.some(check =>
      check.code === ADAPTER_AUTH_MISSING_CHECK_CODE || check.code === "COPILOT_AUTH_REQUIRED" || /_hello_probe_auth_required$/.test(check.code));
