@@ -267,6 +267,13 @@ services:
       OPENCODE_API_KEY: ${OPENAI_API_KEY:-}
     ports:
       - "${BUZZ_PORT:-3000}:3000"
+      # Chief Webapp (served by the frontdoor's resident gateway; frontdoor
+      # shares this netns, so the port is published here). Loopback only: the
+      # Webapp is a login surface, so it is reached via `tailscale serve`
+      # (SETUP.md), not by binding a tailnet IP. Binding 100.x would race
+      # tailscaled at boot and dockerd would not retry the failed start — see
+      # the DEVENV_HTTP_BIND comment on paperclip's ports below.
+      - "127.0.0.1:${HERMES_WEBAPP_PORT:-9120}:9120"
     volumes:
       - buzz-git:/data/git
       - opc-nix:/nix
@@ -440,7 +447,18 @@ services:
       # it must not be fail-silent: the provider logs a WARNING at construction
       # when this resolves empty (memory_tencentdb/__init__.py). SETUP.md says
       # the same thing in the "Frontdoor memory hardening" bullet.
-      MEMORY_TRUSTED_WRITERS: ${MEMORY_TRUSTED_WRITERS:-${BUZZ_ACP_AGENT_OWNER}}
+      #
+      # `webapp:owner` is appended unconditionally: the Webapp has exactly one
+      # basic-login principal (the owner), so its turns are trusted as
+      # <channel>:<principal> = webapp:owner. Empty entries are dropped by the
+      # parser, so an unbound Buzz owner still leaves only webapp:owner.
+      MEMORY_TRUSTED_WRITERS: ${MEMORY_TRUSTED_WRITERS:-${BUZZ_ACP_AGENT_OWNER:-}},webapp:owner
+      # Webapp sign-in. NOT `:?` — empty creds just leave the Webapp off while
+      # Buzz keeps working. The plaintext password is only for the entrypoint
+      # to hash; it is unset before the gateway starts.
+      HERMES_DASHBOARD_BASIC_AUTH_USERNAME: ${HERMES_DASHBOARD_USERNAME:-}
+      HERMES_DASHBOARD_PASSWORD: ${HERMES_DASHBOARD_PASSWORD:-}
+      HERMES_WEBAPP_PUBLIC_URL: ${HERMES_WEBAPP_PUBLIC_URL:-}
       # Paperclip work-plane integration (GitHub dev flow): REST base only —
       # the board API key is injected by the entrypoint from
       # /keys/paperclip-api.key (paperclip-bootstrap writes it); no .env var.
@@ -657,6 +675,9 @@ services:
       HERMES_DASHBOARD: "0"
       HERMES_DASHBOARD_HOST: 0.0.0.0
       HERMES_DASHBOARD_PORT: "9119"
+      # Observer only: never starts or talks to a gateway of its own.
+      OPC_HERMES_DASHBOARD_OBSERVER: "1"
+      OPC_HERMES_GATEWAY_ATTACH_ONLY: "1"
       HERMES_DASHBOARD_BASIC_AUTH_USERNAME: ${HERMES_DASHBOARD_USERNAME:?set in .env}
       HERMES_DASHBOARD_BASIC_AUTH_PASSWORD: ${HERMES_DASHBOARD_PASSWORD:?set in .env}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
