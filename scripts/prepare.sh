@@ -108,6 +108,51 @@ check_identical "model seeding (hermes/paperclip)" \
   patches/hermes/opc-model-seed.sh \
   patches/paperclip/opc-model-seed.sh
 
+# Managed scope: not identical but a SUPERSET. hermes-dashboard (hermes image)
+# also edits the frontdoor home, and its save_config strips every leaf the
+# HERMES image manages. A leaf managed there but missing (or different) in the
+# frontdoor's file would be stripped from the frontdoor's config.yaml and never
+# enforced again: kanban back on, silently (invariant 2).
+check_managed_superset() {
+  local sub=patches/hermes/managed-config.yaml sup=patches/buzz/managed-config.yaml
+  if ! python3 - "$sub" "$sup" <<'PY'
+import sys
+
+def leaves(path):
+    try:
+        import yaml
+    except ImportError:
+        yaml = None
+    if yaml is None:
+        # No PyYAML on this host: compare the files' top-level lines instead.
+        # Every block in these files is one flow-style line, so "each hermes
+        # line appears verbatim in the buzz file" is the same check, stricter.
+        return {line: True for line in open(path, encoding="utf-8").read().splitlines()
+                if line.strip() and not line.lstrip().startswith("#")}
+    out = {}
+    def walk(node, prefix):
+        if isinstance(node, dict) and node:
+            for key, value in node.items():
+                walk(value, prefix + (str(key),))
+        else:
+            out[".".join(prefix)] = node
+    walk(yaml.safe_load(open(path, encoding="utf-8")) or {}, ())
+    return out
+
+sub, sup = leaves(sys.argv[1]), leaves(sys.argv[2])
+bad = [(k, v, sup.get(k, "<missing>")) for k, v in sub.items() if k not in sup or sup[k] != v]
+for key, want, got in bad:
+    print(f"      {key}: hermes={want!r} frontdoor={got!r}")
+sys.exit(1 if bad else 0)
+PY
+  then
+    echo "FAIL  managed scope: $sup must contain every leaf of $sub with the same value"
+    exit 1
+  fi
+  echo "SAME  managed scope (frontdoor ⊇ hermes)"
+}
+check_managed_superset
+
 # ── hermes config schema version ────────────────────────────────────────
 # Both hermes entrypoints seed a config.yaml stamped with OPC_CONFIG_VERSION.
 # Hermes migrates that file IN PLACE on every container boot (its s6

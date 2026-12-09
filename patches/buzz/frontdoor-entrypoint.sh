@@ -1,8 +1,13 @@
 #!/bin/sh
-# Front-door entrypoint: buzz-acp + Hermes ACP.
-# Seeds nix, loads the agent Nostr identity, seeds a Hermes config with the
-# Kanban toolset + dispatcher OFF (OPC authority matrix: Paperclip is the
-# only durable work plane) and model = OpenCode Go, then execs buzz-acp.
+# Front-door entrypoint: buzz-acp + the chief of staff's resident Hermes gateway.
+# Seeds nix, loads the agent Nostr identity, seeds a Hermes config (memory =
+# tencentdb, model = OpenCode Go), writes the agent git identity, starts the
+# gateway supervisor (the gateway also serves the Webapp on :9120), then execs
+# buzz-acp, whose per-conversation `hermes acp` only attaches to that gateway.
+# Kanban toolset + dispatcher OFF (Paperclip is the only durable work plane),
+# lazy installs OFF and the Buzz platform OFF are not seeded here: they are
+# managed scope, baked into the image as /etc/hermes/config.yaml
+# (patches/buzz/managed-config.yaml).
 set -eu
 
 # ── config schema version ────────────────────────────────────────────────
@@ -29,6 +34,29 @@ OPC_CONFIG_VERSION_LEGACY=34
 # Model/base-url/omp-provider seeding, shared with the hermes image so the two
 # cannot disagree about what "the stack model" means.
 . /usr/local/bin/opc-model-seed.sh
+
+# Webapp sign-in (spec §3): the gateway gets a HASH, never the plaintext. The
+# agent shares the gateway's uid and can read /proc/<gateway>/environ, so the
+# plaintext is hashed here, first thing, and unset before any child process —
+# opc-register-agent.sh, the gateway supervisor, buzz-acp — is started from this
+# shell. hash_password is upstream's public helper; its salt is fresh on every
+# boot, which (with no signing secret, on purpose) means a restart signs the
+# phone out. Missing credentials only keep the Webapp off; Buzz is unaffected.
+if [ -n "${HERMES_DASHBOARD_PASSWORD:-}" ]; then
+    if _opc_hash="$(/opt/hermes-src/.venv/bin/python -c 'import os; from plugins.dashboard_auth.basic import hash_password; print(hash_password(os.environ["HERMES_DASHBOARD_PASSWORD"]))')" \
+        && [ -n "$_opc_hash" ]; then
+        export HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH="$_opc_hash"
+        echo "[frontdoor] Webapp sign-in: password hashed for the gateway"
+    else
+        echo "[frontdoor] WARNING: could not hash HERMES_DASHBOARD_PASSWORD; Webapp sign-in stays off"
+    fi
+    unset _opc_hash
+fi
+unset HERMES_DASHBOARD_PASSWORD HERMES_DASHBOARD_BASIC_AUTH_PASSWORD
+# Managed scope reads these as ${VAR}; an unset one stays a literal "${…}".
+export HERMES_WEBAPP_PUBLIC_URL="${HERMES_WEBAPP_PUBLIC_URL:-}" \
+       HERMES_DASHBOARD_BASIC_AUTH_USERNAME="${HERMES_DASHBOARD_BASIC_AUTH_USERNAME:-}" \
+       HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH="${HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH:-}"
 
 . /usr/local/bin/opc-nix-seed.sh
 opc_nix_seed
@@ -168,6 +196,21 @@ if [ -f "${BUZZ_KEYS_DIR:-/keys}/agent.nsec" ]; then
     echo "[frontdoor] agent key copied to $HH/.agent.nsec for runtime uid"
 fi
 
+# Agent git identity for the resident gateway (spec §2). Turns run inside the
+# gateway, which buzz-acp does not start, so buzz-acp's GIT_CONFIG_* env never
+# reaches them; the same entries (crates/buzz-acp/src/git.rs, agent mode) go
+# into a 0600 file in the home instead. It [include]s the gh config that
+# opc_gh_seed wrote above (GIT_CONFIG_GLOBAL), so GitHub credentials stay.
+# A failure costs signed commits and relay git auth, not the boot.
+OPC_AGENT_GIT_CONFIG_GLOBAL=""
+if _opc_git="$(/usr/local/bin/opc-agent-gitconfig.sh "$HH" "$BUZZ_RELAY_URL")"; then
+    OPC_AGENT_GIT_CONFIG_GLOBAL="$(printf '%s\n' "$_opc_git" | sed -n 's/^GIT_CONFIG_GLOBAL=//p')"
+    echo "[frontdoor] agent git identity written to $OPC_AGENT_GIT_CONFIG_GLOBAL"
+else
+    echo "[frontdoor] WARNING: agent git identity not written; the gateway uses the gh config only"
+fi
+unset _opc_git
+
 # Same problem, same fix, for the board key. The issue watcher runs as the
 # agent uid and needs Paperclip access; when it is spawned by the agent it
 # inherits PAPERCLIP_API_KEY, but a watcher started any other way falls back to
@@ -244,11 +287,7 @@ if [ ! -f "$HH/config.yaml" ]; then
     mkdir -p "$HH"
     cat > "$HH/config.yaml" <<YAML
 _config_version: ${OPC_CONFIG_VERSION}
-security:
-  allow_lazy_installs: false
 agent:
-  disabled_toolsets:
-    - kanban
   # Conversational default: answer directly; do NOT explore the environment
   # or run other tools unless the user explicitly asks. Reply text alone is
   # never delivered to Buzz — the agent MUST post its answer via the Buzz CLI
@@ -261,10 +300,6 @@ agent:
   # reads it. Keep this prompt to what it is for: conversational tone and the
   # Buzz posting mechanic.
   system_prompt: "${OPC_FRONTDOOR_PROMPT}"
-kanban:
-  dispatch_in_gateway: false
-  review_dispatch: false
-  auto_decompose: false
 memory:
   provider: memory_tencentdb
 model:
@@ -273,7 +308,7 @@ model:
   base_url: $(opc_yaml_quote "${OPENAI_BASE_URL:-https://opencode.ai/zen/go/v1}")
   default: $(opc_yaml_quote "${OPENAI_MODEL:-deepseek-v4.1-flash}")
 YAML
-    echo "[frontdoor] seeded $HH/config.yaml (kanban disabled; memory=tencentdb; model=${OPENAI_MODEL:-deepseek-v4.1-flash})"
+    echo "[frontdoor] seeded $HH/config.yaml (memory=tencentdb; model=${OPENAI_MODEL:-deepseek-v4.1-flash})"
 fi
 
 # Follow .env on the model lines we seeded (see opc-model-seed.sh: a field is
@@ -389,7 +424,17 @@ fi
 # spams "TUI session store unavailable" while the dashboard loses its
 # Sessions/Chat features. Root-created artifacts written after this line
 # (issue-watcher sweep.log) are harmless diagnostics.
+mkdir -p "$HH/logs"
 chown -R "${HERMES_UID:-10000}:${HERMES_GID:-10000}" "$HH" 2>/dev/null || true
+
+# The chief of staff's resident gateway (spec §2): the only process that starts
+# it is this supervisor (see opc-gateway-supervisor.sh for the exit contract
+# and the environment it hands the gateway). setsid gives it its own session
+# and process group, apart from buzz-acp's pipeline; buzz-acp stays the
+# container's main process, so a parked (exit 78) gateway never stops Buzz.
+OPC_AGENT_GIT_CONFIG_GLOBAL="$OPC_AGENT_GIT_CONFIG_GLOBAL" \
+    setsid /usr/local/bin/opc-gateway-supervisor.sh </dev/null &
+echo "[frontdoor] gateway supervisor started (log: $HH/logs/gateway-supervisor.log)"
 
 # Mirror buzz-acp's own logs (Rust tracing, incl. `acp::thought` reasoning
 # enabled via RUST_LOG) AND the ACP agent's python stderr logs into the shared

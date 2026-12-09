@@ -128,9 +128,22 @@ echo "── checkout $PROJ: $OLD → $TAG ──"
 # Drop stale patched files so a new version's checkout never collides with them.
 find "$UP" -type d -name opc -prune -exec rm -rf {} +
 git -C "$UP" checkout "$TAG"
-if [[ "$PROJ" == hermes && "$old_pin" != "$TAG" ]]; then
-  sed -E -i "s|(git clone --depth 1 --branch )v[0-9.]+|\1${TAG}|" "$pin_file"
-  echo "aligned frontdoor Hermes pin: $old_pin → $TAG"
+if [[ "$PROJ" == hermes ]]; then
+  # The clone tag plus the three places the frontdoor stamps the version
+  # (install stamp --base-version/--display-version, image-provenance
+  # "version"); the number is the tag without its leading v. Idempotent, so it
+  # also repairs a version left behind by a hand-edited clone line.
+  pin_ver="${TAG#v}"
+  sed -E -i \
+    -e "s|(git clone --depth 1 --branch )v[0-9.]+|\1${TAG}|" \
+    -e "s|(--base-version )[0-9][0-9.]*|\1${pin_ver}|" \
+    -e "s|(--display-version )[0-9][0-9.]*|\1${pin_ver}|" \
+    -e "s|(\"image\":\"opc/frontdoor\",\"version\":\")[0-9][0-9.]*|\1${pin_ver}|" \
+    "$pin_file"
+  if [[ "$old_pin" != "$TAG" ]]; then
+    echo "aligned frontdoor Hermes pin: $old_pin → $TAG"
+  fi
+  echo "frontdoor Hermes version stamps: $pin_ver"
 fi
 git add "$UP"
 echo "── re-apply patches ──"

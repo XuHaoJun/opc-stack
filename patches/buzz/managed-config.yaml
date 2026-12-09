@@ -1,0 +1,36 @@
+# OPC managed scope for the frontdoor image -> /etc/hermes/config.yaml (root, 0444).
+#
+# Same mechanism as patches/hermes/managed-config.yaml (read its header): Hermes
+# deep-merges this file ON TOP of the home's config.yaml on every load, lists
+# replace, and save_config strips these leaves from user writes.
+#
+# MUST stay a superset (same values) of patches/hermes/managed-config.yaml.
+# hermes-dashboard runs the hermes image but edits THIS home too, and its
+# save_config strips the leaves managed in the hermes image; a leaf that is
+# managed there but missing here would be stripped from the frontdoor's file and
+# then never enforced. scripts/prepare.sh refuses to build when they drift.
+security: {allow_lazy_installs: false}
+agent: {disabled_toolsets: [kanban]}
+kanban: {dispatch_in_gateway: false, review_dispatch: false, auto_decompose: false}
+platforms: {buzz: {enabled: false}}
+
+# Frontdoor only: the chief's resident gateway serves the Webapp (the phone
+# backup channel, spec §3). 0.0.0.0 inside the container is what docker port
+# forwarding needs; compose publishes it on host loopback only, and
+# `tailscale serve` provides HTTPS on the tailnet.
+#
+# ${VAR} expands against the PROCESS env (managed scope never reads the home's
+# .env). opc-gateway-supervisor.sh always defines these three, empty when not
+# configured, because an UNSET variable stays a literal "${…}":
+#   - public_url "" is upstream's "no public URL" (sign-in still applies: the
+#     bind is a wildcard).
+#   - username "" or password_hash "" → the basic sign-in provider skips
+#     registration, the Webapp listener refuses to start without a sign-in
+#     provider and the gateway falls back to its private loopback listener
+#     (webapp_status unavailable). Buzz keeps working.
+# The hash comes from frontdoor-entrypoint.sh (hash_password over
+# HERMES_DASHBOARD_PASSWORD, then the plaintext is unset). No signing secret on
+# purpose: the agent shares the gateway's uid and could forge sessions with it;
+# the price is a fresh sign-in after every gateway restart.
+webapp: {enabled: true, host: 0.0.0.0, port: 9120, public_url: "${HERMES_WEBAPP_PUBLIC_URL}"}
+dashboard: {basic_auth: {username: "${HERMES_DASHBOARD_BASIC_AUTH_USERNAME}", password_hash: "${HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH}"}}

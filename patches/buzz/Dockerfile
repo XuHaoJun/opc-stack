@@ -12,7 +12,7 @@
 #
 # Targets:
 #   opc-relay     — the Buzz relay (Postgres + Redis + S3-backed media)
-#   opc-frontdoor — buzz-acp + buzz CLI + Hermes Agent CLI (ACP) in one box
+#   opc-frontdoor — buzz-acp + buzz CLI + Hermes (resident gateway + Webapp, ACP) in one box
 
 # Must match `rust-toolchain.toml` at the pinned tag (1.98.1 at desktop-v0.5.30).
 # A lower base image still builds — rustup would download the pinned toolchain —
@@ -298,36 +298,64 @@ WORKDIR /var/lib/buzz
 ENTRYPOINT ["/usr/local/bin/buzz-entrypoint.sh"]
 CMD ["/usr/local/bin/buzz-relay"]
 
-# ─── Stage 7: Buzz front door (buzz-acp + Hermes ACP) ───────────────────────
-# Hermes Agent CLI installed from the upstream release tag on the git clone
-# below — that line is the single source of truth, and scripts/upgrade.sh
-# rewrites it. Do NOT repeat the version in this comment: the sed only touches
-# the clone line, so a version written here is guaranteed to drift (it sat at
-# v2026.8.13 while the clone had moved to v2026.8.19).
+# ─── Stage 7: Buzz front door (buzz-acp + Hermes gateway/ACP) ───────────────
+# Hermes Agent installed from the upstream release tag on the git clone in the
+# hermes-src stage below — that line is the single source of truth, and
+# scripts/upgrade.sh rewrites it (plus --base-version, --display-version and the
+# image-provenance "version" further down). Do NOT repeat the version in this
+# comment: a version written here is guaranteed to drift (it sat at v2026.8.13
+# while the clone had moved to v2026.8.19).
 # Installed from git rather than PyPI because the published hermes-agent
 # package lags the release tags.
 # Build-only bootstrap: Bookworm's Python 3.11.2 lacks tarfile's safe filter
 # API. Mount this newer interpreter for provisioning, never copy it to runtime.
 FROM python:3.14.7-slim-bookworm@sha256:82bc3c539b8813ada9d68c63b40158fa002f7f33de9bf3312a3dfdc0620dff56 AS hermes-pm-bootstrap
 
+# Patched Hermes source, shared by the Webapp build and the runtime below.
+# Strict application (--fuzz=0) makes upstream drift a build error. Same order
+# as tests/hermes-patches.sh and patches/hermes/Dockerfile.
+FROM hermes-pm-bootstrap AS hermes-src
+COPY opc/patches/hermes-acp-memory-ingress.patch opc/patches/hermes-opc-gateway-guards.patch /tmp/
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git patch \
+    && rm -rf /var/lib/apt/lists/* \
+    && git clone --depth 1 --branch v1.0.0 \
+        https://github.com/NousResearch/hermes-agent.git /opt/hermes-src \
+    && (cd /opt/hermes-src \
+        && patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/hermes-acp-memory-ingress.patch \
+        && patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/hermes-opc-gateway-guards.patch)
+
+# The Webapp (browser-hosted Desktop) bundle the resident gateway serves on
+# :9120. Built with the release's own recipe and its PM-pinned node + pnpm, in a
+# stage of its own: only dist-webapp reaches the runtime, served as a packaged
+# bundle (HERMES_WEBAPP_DIST — never rebuilt or marked stale at runtime).
+FROM hermes-src AS hermes-webapp
+WORKDIR /opt/hermes-src
+ENV HERMES_RUNTIME_DIR=/opt/hermes-webapp-tools
+# PM's node needs libatomic1; without it PM falls back to its own apt-get.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libatomic1 \
+    && rm -rf /var/lib/apt/lists/*
+RUN python3 -c 'from pathlib import Path; from pm import ensure, installed_package; [ensure(name, explicit=True) for name in ("npm", "pnpm")]; [Path("/usr/local/bin", command).symlink_to(installed_package(package).binary) for command, package in (("node", "node"), ("pnpm", "pnpm"))]' \
+    && node --version && pnpm --version
+RUN node apps/desktop/scripts/build-webapp.mjs --deps-only \
+    && node apps/desktop/scripts/build-webapp.mjs \
+    && test -f apps/desktop/dist-webapp/index.html
+
 FROM opc-relay AS opc-frontdoor
 
-# Hermes runtime overlays: strict application makes upstream drift a build error.
-COPY opc/patches/hermes-acp-memory-ingress.patch opc/patches/hermes-native-shared-home.patch opc/patches/hermes-native-tui.patch /tmp/
+# Both overlays stay in /tmp: the hermes image applies the same files
+# (patches/hermes/Dockerfile: COPY --from=buzz-cli /tmp/...).
+COPY opc/patches/hermes-acp-memory-ingress.patch opc/patches/hermes-opc-gateway-guards.patch /tmp/
 
 # The mounted bootstrap interpreter only provisions PM. Runtime Python and
 # tool versions come exclusively from the release's sha-verified PM lock.
 ENV HERMES_RUNTIME_DIR=/opt/hermes-src/tools \
     CC=gcc CXX=g++
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 git patch gcc g++ make libffi-dev libatomic1 util-linux \
-    && rm -rf /var/lib/apt/lists/* \
-    && git clone --depth 1 --branch v0.23.0 \
-        https://github.com/NousResearch/hermes-agent.git /opt/hermes-src \
-    && (cd /opt/hermes-src \
-        && patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/hermes-acp-memory-ingress.patch \
-        && patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/hermes-native-shared-home.patch \
-        && patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/hermes-native-tui.patch)
+    && apt-get install -y --no-install-recommends python3 git gcc g++ make libffi-dev libatomic1 util-linux \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=hermes-src /opt/hermes-src /opt/hermes-src
 WORKDIR /opt/hermes-src
 RUN --mount=type=bind,from=hermes-pm-bootstrap,source=/usr/local,target=/usr/local,ro \
     LD_LIBRARY_PATH=/usr/local/lib /usr/local/bin/python3 -c 'from pm import ensure; [ensure(name, explicit=True) for name in ("uv", "npm")]'
@@ -339,9 +367,9 @@ RUN /usr/bin/python3 -c 'from pathlib import Path; from pm import installed_pack
     && /opt/hermes-src/.venv/bin/python -c 'import sysconfig; from pathlib import Path; binding = Path(sysconfig.get_path("purelib")) / "hermes-agent.pth"; binding.write_text("/opt/hermes-src\n", encoding="utf-8"); binding.chmod(0o444)' \
     && python3 -c 'from pathlib import Path; from pm import stage_manager_runtime; from scripts.bundles.payload import seal_pm_runtime; root = Path("/opt/hermes-src"); python = Path("/usr/local/bin/python3").resolve(); stage_manager_runtime(python=python, destination=root / "pm-runtime", project=root / "pm"); seal_pm_runtime(root, python)' \
     && python3 scripts/write_install_stamp.py --output /opt/hermes-src/install-stamp.json \
-        --commit "$(git rev-parse HEAD)" --base-version 0.23.0 --display-version 0.23.0 \
+        --commit "$(git rev-parse HEAD)" --base-version 1.0.0 --display-version 1.0.0 \
         --distance 0 --source opc --distribution docker --update-mechanism external --runtime-dir tools \
-    && python3 -c 'import json; from pathlib import Path; root = Path("/opt/hermes-src"); path = root / "install-stamp.json"; stamp = json.loads(path.read_text()); stamp["pmRuntime"] = str(root / "pm-runtime"); path.write_text(json.dumps(stamp) + "\n"); (root / ".install_method").write_text("docker\n"); marker = Path("/etc/hermes/image-provenance.json"); marker.parent.mkdir(parents=True, exist_ok=True); marker.write_text(json.dumps({"schema":1,"deployment_kind":"image","manager":"docker","image":"opc/frontdoor","version":"0.23.0","revision":stamp["commit"]}) + "\n"); marker.chmod(0o444)' \
+    && python3 -c 'import json; from pathlib import Path; root = Path("/opt/hermes-src"); path = root / "install-stamp.json"; stamp = json.loads(path.read_text()); stamp["pmRuntime"] = str(root / "pm-runtime"); path.write_text(json.dumps(stamp) + "\n"); (root / ".install_method").write_text("docker\n"); marker = Path("/etc/hermes/image-provenance.json"); marker.parent.mkdir(parents=True, exist_ok=True); marker.write_text(json.dumps({"schema":1,"deployment_kind":"image","manager":"docker","image":"opc/frontdoor","version":"1.0.0","revision":stamp["commit"]}) + "\n"); marker.chmod(0o444)' \
     && chmod 0644 /opt/hermes-src/tools/facts.json \
     && rm -f /opt/hermes-src/.venv/.lock /opt/hermes-src/pm-runtime/.lock
 
@@ -350,16 +378,38 @@ ENV PATH="/opt/hermes-src/.venv/bin:${PATH}" \
     HERMES_WRITE_SAFE_ROOT=/opt/data \
     HERMES_PYTHON=/opt/hermes-src/.venv/bin/python \
     HERMES_DISABLE_LAZY_INSTALLS=1 \
-    OPC_HERMES_SHARED_NATIVE=1 \
     PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 WORKDIR /var/lib/buzz
 # Exercise the sealed source binding from the actual launch directory and UID,
 # not the checkout (which would hide a missing .pth through sys.path[0]).
 RUN mkdir -p /opt/data && chown 10000:10000 /opt/data \
     && setpriv --reuid=10000 --regid=10000 --clear-groups env HOME=/opt/data \
-        /opt/hermes-src/.venv/bin/python -c 'import os, sys, hermes_cli, acp_adapter.server; assert os.getuid() == 10000; assert sys.version_info[:2] == (3, 14)' \
+        /opt/hermes-src/.venv/bin/python -c 'import os, sys, hermes_cli, acp_adapter.server, hermes_cli.opc_guards, gateway.opc_memory_stamp; assert os.getuid() == 10000; assert sys.version_info[:2] == (3, 14)' \
     && setpriv --reuid=10000 --regid=10000 --clear-groups env HOME=/opt/data \
         /opt/hermes-src/.venv/bin/hermes --version
+
+# Webapp bundle (hermes-webapp stage above), served as packaged.
+COPY --from=hermes-webapp /opt/hermes-src/apps/desktop/dist-webapp /opt/hermes-webapp
+ENV HERMES_WEBAPP_DIST=/opt/hermes-webapp
+
+# Managed scope (hermes_cli/managed_scope.py): deep-merged ON TOP of the home's
+# config.yaml on every load; save_config strips its leaves from user writes.
+# Kanban off, lazy installs off, Buzz platform off, and the Webapp + its
+# sign-in. Root-owned 0444: the runtime uid cannot edit it. Must stay a
+# superset of the hermes image's copy (scripts/prepare.sh enforces it).
+COPY --chmod=0444 opc/managed-config.yaml /etc/hermes/config.yaml
+
+# Resident gateway: supervisor (exit-code contract, gateway env) and the agent
+# git identity it hands the gateway as a home-resident config file.
+COPY --chmod=0755 opc/opc-gateway-supervisor.sh /usr/local/bin/opc-gateway-supervisor.sh
+COPY --chmod=0755 opc/opc-agent-gitconfig.sh /usr/local/bin/opc-agent-gitconfig.sh
+# git's credential helper `nostr` and gpg.x509.program `git-sign-nostr`: buzz-acp
+# dispatches on argv0 (crates/buzz-acp/src/lib.rs run()), exactly the links
+# git.rs puts in its temp dir. The supervisor prefixes this dir onto the
+# gateway's PATH.
+RUN mkdir -p /usr/local/libexec/opc-git \
+    && ln -s /usr/local/bin/buzz-acp /usr/local/libexec/opc-git/git-credential-nostr \
+    && ln -s /usr/local/bin/buzz-acp /usr/local/libexec/opc-git/git-sign-nostr
 
 # memory_tencentdb MemoryProvider (TencentDB Knowledge Plane, PRD v10.1) —
 # seeded into $HERMES_HOME/plugins/ at boot by frontdoor-entrypoint.sh.

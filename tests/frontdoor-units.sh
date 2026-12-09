@@ -1,0 +1,264 @@
+#!/bin/sh
+# Offline unit gates for the frontdoor image. No stack, no network, no real keys.
+#
+#   OPC_IMAGE=opcv1/frontdoor:local tests/frontdoor-units.sh
+#
+# What it pins (spec docs/superpowers/specs/2026-12-10-hermes-v1-upgrade-design.md §2/§3):
+#   1. opc-agent-gitconfig.sh writes the agent git identity that buzz-acp's git.rs
+#      used to inject as GIT_CONFIG_* env. Compared against
+#      tests/fixtures/frontdoor-agent-git-golden.json (placeholders substituted,
+#      `compare_presence_only` keys checked for presence). The existing global
+#      (gh credentials) stays visible through an [include] that comes FIRST.
+#   2. opc-gateway-supervisor.sh honours the --external-supervisor exit contract:
+#      0 → back off, 75 → rerun at once, 78 → stop for good.
+#   3. The gateway's environment carries no Buzz key, no dashboard password, no
+#      attach-only flag, no git env config, and does carry the static agent env.
+#   4. The hermes wrapper sets attach-only for `acp` only, and keeps the agent git
+#      config for the gateway.
+#   5. Image contents: managed scope, Webapp bundle, git helper links, guards module.
+#   6. The resident gateway's Webapp: signed-in with credentials, off (and the
+#      gateway still up) without them.
+set -eu
+cd "$(dirname "$0")/.."
+
+IMG="${OPC_IMAGE:-${IMAGE_PREFIX:-opc}/frontdoor:local}"
+GOLDEN=tests/fixtures/frontdoor-agent-git-golden.json
+
+fail() { echo "FAIL  $1"; exit 1; }
+pass() { echo "ok    $1"; }
+
+docker image inspect "$IMG" >/dev/null 2>&1 || fail "image $IMG not found (build it first)"
+
+T="$(mktemp -d)"
+chmod 0777 "$T"
+cleanup() {
+  # Files are created by root / uid 10000 inside the container; remove them there.
+  docker run --rm --network none -v "$T:/t" --entrypoint sh "$IMG" -c 'rm -rf /t/* /t/.[!.]* 2>/dev/null; true' >/dev/null 2>&1 || true
+  rmdir "$T" 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+# in_image <script> [docker run args...]: run a sh script in the image, offline, /t = $T.
+in_image() {
+  _script="$1"; shift
+  docker run --rm --network none -v "$T:/t" "$@" --entrypoint sh "$IMG" -c "$_script"
+}
+
+# ── test identity: generated here, never a real key ─────────────────────────
+KEYOUT="$(in_image '/usr/local/bin/buzz-admin generate-key')"
+PUB="$(printf '%s\n' "$KEYOUT" | sed -n 's/^Public key:  //p')"
+SEC="$(printf '%s\n' "$KEYOUT" | sed -n 's/^Secret key:  //p')"
+[ "${#PUB}" = 64 ] && [ "${#SEC}" = 64 ] || fail "could not generate a test key: $KEYOUT"
+
+# ── 1. agent git config matches the golden ───────────────────────────────────
+# check_gitconfig <case> <relay-url> <expected RELAY> <expected HOST>
+check_gitconfig() {
+  _case="$1" _relay="$2" _want_relay="$3" _want_host="$4"
+  in_image "
+    set -e
+    mkdir -p /t/home
+    printf '%s' '$SEC' > /t/home/.agent.nsec
+    chmod 600 /t/home/.agent.nsec
+    rm -f /t/global
+    git config --file /t/global url.https://github.com/.insteadOf git@github.com:
+    GIT_CONFIG_GLOBAL=/t/global /usr/local/bin/opc-agent-gitconfig.sh /t/home '$_relay' > /t/$_case.out
+    git config --file /t/home/.opc/git/config --list > /t/$_case.list
+    stat -c '%a %u' /t/home/.opc/git /t/home/.opc/git/config /t/home/.opc/git/.nostr-key > /t/$_case.stat
+    cat /t/home/.opc/git/.nostr-key > /t/$_case.key
+    GIT_CONFIG_GLOBAL=/t/home/.opc/git/config git config --global --includes --get url.https://github.com/.insteadof > /t/$_case.incl || true
+  " || fail "$_case: opc-agent-gitconfig.sh failed"
+
+  [ "$(cat "$T/$_case.out")" = "GIT_CONFIG_GLOBAL=/t/home/.opc/git/config" ] \
+    || fail "$_case: unexpected stdout: $(cat "$T/$_case.out")"
+  [ "$(cat "$T/$_case.stat")" = "$(printf '700 10000\n600 10000\n600 10000')" ] \
+    || fail "$_case: permissions/owner wrong: $(cat "$T/$_case.stat" | tr '\n' ' ')"
+  [ "$(cat "$T/$_case.key")" = "$SEC" ] || fail "$_case: keyfile is not the hex secret (no newline)"
+  [ "$(cat "$T/$_case.incl")" = "git@github.com:" ] \
+    || fail "$_case: entry from the included global is not visible through the agent config"
+
+  python3 - "$GOLDEN" "$T/$_case.list" "$PUB" "$_want_relay" "$_want_host" <<'PY' || fail "$_case: git config differs from the golden"
+import json, sys
+golden_path, list_path, pub, relay, host = sys.argv[1:]
+golden = json.load(open(golden_path))
+subst = {"<KEYDIR>": "/t/home/.opc/git", "<PUBKEY>": pub, "<RELAY>": relay, "<HOST>": host}
+def fill(s):
+    for k, v in subst.items():
+        s = s.replace(k, v)
+    return s
+def split(key):
+    # git's key equality: section and variable ignore case, the subsection does not.
+    section, rest = key.split(".", 1)
+    sub, _, var = rest.rpartition(".")
+    return (section.lower(), sub, var.lower())
+got = []
+for line in open(list_path, encoding="utf-8").read().splitlines():
+    k, _, v = line.partition("=")
+    got.append((k, v))
+if not got or got[0] != ("include.path", "/t/global"):
+    sys.exit(f"first entry must include the existing global, got {got[:1]}")
+got = got[1:]
+want = [(fill(k), fill(v)) for k, v in golden["git_config"]]
+presence = {split(k) for k in golden.get("compare_presence_only", [])}
+if [split(k) for k, _ in got] != [split(k) for k, _ in want]:
+    sys.exit(f"key sequence differs:\n got  {[k for k, _ in got]}\n want {[k for k, _ in want]}")
+for (gk, gv), (wk, wv) in zip(got, want):
+    if split(wk) in presence:
+        if not gv:
+            sys.exit(f"{wk} is empty")
+        continue
+    if gv != wv:
+        sys.exit(f"{wk}: got {gv!r}, want {wv!r}")
+PY
+  pass "$_case: agent git config equals the golden (include first, 0700/0600, uid 10000)"
+}
+check_gitconfig tailnet "wss://relay.example.ts.net/" "https://relay.example.ts.net" "relay.example.ts.net"
+# Second run on the same home: idempotent rewrite, localhost host → "buzz" (git.rs identity_entries).
+check_gitconfig localhost "ws://localhost:3000" "http://localhost:3000" "buzz"
+
+# ── 2 + 3. supervisor exit contract and gateway environment ──────────────────
+mkdir -p "$T/sup"
+chmod 0777 "$T/sup"
+cat > "$T/fake-hermes" <<'SH'
+#!/bin/sh
+n=$(( $(cat /t/sup/count 2>/dev/null || echo 0) + 1 ))
+echo "$n" > /t/sup/count
+date +%s%N > /t/sup/time.$n
+env > /t/sup/env.$n
+echo "$*" > /t/sup/args.$n
+echo "fake gateway run $n"
+case "$n" in 1) exit 0 ;; 2) exit 75 ;; 3) exit 78 ;; *) exit 0 ;; esac
+SH
+chmod 0755 "$T/fake-hermes"
+timeout 90 docker run --rm --network none -v "$T:/t" \
+  -v "$T/fake-hermes:/usr/local/libexec/hermes:ro" \
+  -e HERMES_HOME=/t/home \
+  -e OPC_GATEWAY_LOG=/t/sup/gateway-supervisor.log \
+  -e OPC_AGENT_GIT_CONFIG_GLOBAL=/t/home/.opc/git/config \
+  -e BUZZ_PRIVATE_KEY=deadbeef -e BUZZ_RELAY_URL=ws://buzz:3000 -e NOSTR_PRIVATE_KEY=deadbeef \
+  -e HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=plaintext -e HERMES_DASHBOARD_PASSWORD=plaintext \
+  -e OPC_HERMES_GATEWAY_ATTACH_ONLY=1 \
+  -e GIT_CONFIG_PARAMETERS="'user.name=x'" -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=user.name -e GIT_CONFIG_VALUE_0=x \
+  -e GIT_CONFIG_GLOBAL=/t/global \
+  --entrypoint /usr/local/bin/opc-gateway-supervisor.sh "$IMG" >"$T/sup/stdout" 2>&1 \
+  || fail "supervisor did not stop on its own after exit 78 (rc $?): $(tail -5 "$T/sup/stdout")"
+[ "$(cat "$T/sup/count" 2>/dev/null)" = 3 ] || fail "supervisor ran the gateway $(cat "$T/sup/count" 2>/dev/null || echo 0) times, want 3"
+grep -q "FATAL exit 78" "$T/sup/gateway-supervisor.log" || fail "log has no 'FATAL exit 78'"
+grep -q "fake gateway run 2" "$T/sup/gateway-supervisor.log" || fail "gateway output is not in the supervisor log"
+python3 - "$T/sup" <<'PY' || fail "supervisor timing: exit 0 must back off, exit 75 must rerun at once"
+import sys
+d = sys.argv[1]
+t = [int(open(f"{d}/time.{i}").read()) / 1e9 for i in (1, 2, 3)]
+if t[1] - t[0] < 0.9:
+    sys.exit(f"exit 0 → rerun after {t[1]-t[0]:.2f}s, want >= 1s backoff")
+if t[2] - t[1] > 0.9:
+    sys.exit(f"exit 75 → rerun after {t[2]-t[1]:.2f}s, want immediate")
+PY
+pass "supervisor: 0 backs off, 75 reruns at once, 78 stops (3 runs, FATAL logged)"
+
+[ "$(cat "$T/sup/args.1")" = "gateway run --external-supervisor" ] || fail "gateway argv: $(cat "$T/sup/args.1")"
+E="$T/sup/env.1"
+for v in BUZZ_PRIVATE_KEY BUZZ_RELAY_URL NOSTR_PRIVATE_KEY HERMES_DASHBOARD_BASIC_AUTH_PASSWORD \
+         HERMES_DASHBOARD_PASSWORD OPC_HERMES_GATEWAY_ATTACH_ONLY GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT \
+         GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 OPC_AGENT_GIT_CONFIG_GLOBAL; do
+  grep -q "^$v=" "$E" && fail "gateway env still carries $v"
+done
+for kv in BUZZ_OUTPUT_FORMAT=agent HERMES_ACP_SKIP_CONFIGURED_MCP=1 GIT_TERMINAL_PROMPT=0 \
+          BUZZ_GIT_IDENTITY=agent HERMES_DISABLE_LAZY_INSTALLS=1 \
+          GIT_CONFIG_GLOBAL=/t/home/.opc/git/config; do
+  grep -qx "$kv" "$E" || fail "gateway env lacks $kv"
+done
+# Managed scope expands ${VAR}; an UNSET var stays literal (and a literal public_url
+# turns the Webapp off), so the supervisor must define them, empty if need be.
+for v in HERMES_WEBAPP_PUBLIC_URL HERMES_DASHBOARD_BASIC_AUTH_USERNAME HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH; do
+  grep -q "^$v=" "$E" || fail "gateway env does not define $v (managed-scope \${$v} would stay literal)"
+done
+grep -q '^PATH=/usr/local/libexec/opc-git:' "$E" || fail "gateway PATH does not start with the git helper dir"
+pass "gateway env: no keys/password/attach-only/git env config; static agent env + agent GIT_CONFIG_GLOBAL"
+
+# ── 4. wrapper: attach-only for acp only; agent git config kept ──────────────
+cat > "$T/fake-venv-hermes" <<'SH'
+#!/bin/sh
+{ echo "uid=$(id -u) groups=$(id -G)"; env; } > "/t/wrap.$1"
+SH
+chmod 0755 "$T/fake-venv-hermes"
+in_image '
+  set -e
+  mkdir -p /t/home/.opc/git
+  HERMES_HOME=/t/home /usr/local/libexec/hermes acp
+  HERMES_HOME=/t/home OPC_HERMES_GATEWAY_ATTACH_ONLY= GIT_CONFIG_GLOBAL=/t/home/.opc/git/config /usr/local/libexec/hermes gateway run
+' -v "$T/fake-venv-hermes:/opt/hermes-src/.venv/bin/hermes:ro" || fail "wrapper run failed"
+grep -qx "OPC_HERMES_GATEWAY_ATTACH_ONLY=1" "$T/wrap.acp" || fail "wrapper: acp is not attach-only"
+grep -q "^OPC_HERMES_GATEWAY_ATTACH_ONLY=1" "$T/wrap.gateway" && fail "wrapper: gateway run got attach-only"
+grep -qx "GIT_CONFIG_GLOBAL=/t/home/.opc/git/config" "$T/wrap.gateway" || fail "wrapper: gateway lost the agent git config"
+grep -q "^uid=10000 groups=.*\b3000\b" "$T/wrap.gateway" || fail "wrapper: not uid 10000 + nixagents: $(head -1 "$T/wrap.gateway")"
+pass "wrapper: attach-only only for acp; gateway keeps agent git config, uid 10000 + gid 3000"
+
+# ── 5. image contents ─────────────────────────────────────────────────────────
+in_image '
+  set -e
+  [ "$(stat -c "%a %U" /etc/hermes/config.yaml)" = "444 root" ] || { echo "managed scope not 0444 root"; exit 1; }
+  grep -q "port: 9120" /etc/hermes/config.yaml || { echo "no webapp block"; exit 1; }
+  [ -n "${HERMES_WEBAPP_DIST:-}" ] && [ -f "$HERMES_WEBAPP_DIST/index.html" ] || { echo "no webapp bundle at ${HERMES_WEBAPP_DIST:-unset}"; exit 1; }
+  for h in git-credential-nostr git-sign-nostr; do
+    [ "$(readlink /usr/local/libexec/opc-git/$h)" = /usr/local/bin/buzz-acp ] || { echo "$h link wrong"; exit 1; }
+  done
+  [ -z "${OPC_HERMES_SHARED_NATIVE:-}" ] || { echo "OPC_HERMES_SHARED_NATIVE still set"; exit 1; }
+  [ -f /tmp/hermes-acp-memory-ingress.patch ] && [ -f /tmp/hermes-opc-gateway-guards.patch ] || { echo "patches not left in /tmp for the hermes image"; exit 1; }
+  /opt/hermes-src/.venv/bin/python -c "import hermes_cli.opc_guards, gateway.opc_memory_stamp"
+  h="$(HERMES_DASHBOARD_PASSWORD=pw /opt/hermes-src/.venv/bin/python -c "import os; from plugins.dashboard_auth.basic import hash_password; print(hash_password(os.environ[\"HERMES_DASHBOARD_PASSWORD\"]))")"
+  /opt/hermes-src/.venv/bin/python -c "import sys; from plugins.dashboard_auth.basic import validate_password_hash; sys.exit(0 if validate_password_hash(sys.argv[1]) else 1)" "$h"
+' || fail "image contents"
+pass "image: managed scope 0444, Webapp bundle, git helper links, guards + stamp modules, hash_password"
+
+# The entrypoint drops the plaintext before anything is started from it.
+EP=patches/buzz/frontdoor-entrypoint.sh
+unset_line="$(grep -n '^unset HERMES_DASHBOARD_PASSWORD' "$EP" | head -1 | cut -d: -f1)"
+first_bg="$(grep -n '&$\|setsid' "$EP" | head -1 | cut -d: -f1)"
+[ -n "$unset_line" ] && [ -n "$first_bg" ] && [ "$unset_line" -lt "$first_bg" ] \
+  || fail "entrypoint must unset HERMES_DASHBOARD_PASSWORD before starting any background process"
+pass "entrypoint unsets the plaintext dashboard password before any child starts"
+
+# ── 6. resident gateway: Webapp with and without credentials (real gateway) ──
+cat > "$T/gw.sh" <<'SH'
+set -u
+mode="$1"
+home="/t/gw-$mode"
+mkdir -p "$home" && chown 10000:10000 "$home"
+export HERMES_HOME="$home" OPC_GATEWAY_LOG="$home/sup.log"
+if [ "$mode" = creds ]; then
+  export HERMES_DASHBOARD_BASIC_AUTH_USERNAME=opc
+  export HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH="$(/opt/hermes-src/.venv/bin/python -c 'from plugins.dashboard_auth.basic import hash_password; print(hash_password("gate-pw"))')"
+fi
+/usr/local/bin/opc-gateway-supervisor.sh 2>/dev/null &
+code=000
+i=0
+while [ "$i" -lt 120 ]; do
+  i=$((i + 1))
+  code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9120/ 2>/dev/null)"
+  case "$code" in 000|503) ;; *) break ;; esac
+  grep -q "Webapp unavailable" "$home/sup.log" "$home"/logs/*.log 2>/dev/null && break
+  sleep 1
+done
+login() {
+  curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' \
+    -d "{\"provider\":\"basic\",\"username\":\"opc\",\"password\":\"$1\"}" http://127.0.0.1:9120/auth/password-login
+}
+echo "root=$code"
+echo "sessions=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9120/api/sessions)"
+echo "badpw=$(login wrong)"
+echo "goodpw=$(login gate-pw)"
+sleep 3
+echo "gateways=$(grep -l 'gateway.run' /proc/[0-9]*/cmdline 2>/dev/null | wc -l)"
+grep -q "Webapp unavailable" "$home"/logs/*.log 2>/dev/null && echo "unavailable=yes" || echo "unavailable=no"
+SH
+r="$(timeout 240 docker run --rm --network none -v "$T:/t" --entrypoint sh "$IMG" /t/gw.sh creds)" || fail "gateway (creds) run failed"
+printf '%s\n' "$r" | grep -qx "root=302" && printf '%s\n' "$r" | grep -qx "sessions=401" \
+  && printf '%s\n' "$r" | grep -qx "badpw=401" && printf '%s\n' "$r" | grep -qx "goodpw=200" \
+  && printf '%s\n' "$r" | grep -qx "gateways=1" \
+  || fail "Webapp with credentials: $(printf '%s' "$r" | tr '\n' ' ')"
+pass "Webapp with credentials: / 302, /api/sessions 401, wrong password 401, right password 200, one gateway"
+r="$(timeout 240 docker run --rm --network none -v "$T:/t" --entrypoint sh "$IMG" /t/gw.sh nocreds)" || fail "gateway (nocreds) run failed"
+printf '%s\n' "$r" | grep -qx "root=000" && printf '%s\n' "$r" | grep -qx "unavailable=yes" \
+  && printf '%s\n' "$r" | grep -qx "gateways=1" \
+  || fail "Webapp without credentials: $(printf '%s' "$r" | tr '\n' ' ')"
+pass "Webapp without credentials: nothing on :9120, webapp unavailable, gateway still running"
