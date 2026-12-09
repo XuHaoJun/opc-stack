@@ -79,7 +79,10 @@ check "buzz relay REST  :${BUZZ_PORT:-3000}/_readiness" http_ok "http://127.0.0.
 # /_readiness above stays exempt. Both rows below are deliberate invariant
 # checks, not incidental behaviour — turn the flag back on and the 404 goes
 # green-as-200, which is what "one host = one community" is supposed to forbid.
-RELAY_HOST="${BUZZ_RELAY_URL#*://}"; RELAY_HOST="${RELAY_HOST%%/*}"; RELAY_HOST="${RELAY_HOST%%:*}"
+# The canonical authority is host[:port] exactly as RELAY_URL spells it — the
+# relay compares the whole Host header, so a URL with an explicit port (the
+# fresh-install rehearsal's ws://<host>:4000) must keep it.
+RELAY_HOST="${BUZZ_RELAY_URL#*://}"; RELAY_HOST="${RELAY_HOST%%/*}"
 check "buzz relay serves canonical Host ($RELAY_HOST → NIP-11 200)" \
   http_ok_host "$RELAY_HOST" "${BUZZ_PORT:-3000}" /info 200
 check "buzz relay rejects a non-canonical Host (→ 404)" \
