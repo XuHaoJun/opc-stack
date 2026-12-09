@@ -40,3 +40,4 @@ platforms: {buzz: {enabled: false}, api_server: {enabled: false}}
 # purpose: the agent shares the gateway's uid and could forge sessions with it;
 # the price is a fresh sign-in after every gateway restart.
 webapp: {enabled: true, host: 0.0.0.0, port: 9120, public_url: "${HERMES_WEBAPP_PUBLIC_URL}"}
+dashboard: {basic_auth: {username: "${HERMES_DASHBOARD_BASIC_AUTH_USERNAME}", password_hash: "${HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH}"}}

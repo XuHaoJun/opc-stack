@@ -19,6 +19,8 @@
 #   6. The resident gateway's Webapp: signed-in with credentials, off (and the
 #      gateway still up) without them; no api_server even when the home's .env
 #      carries a usable API_SERVER_KEY (hermes-dashboard's stage2-hook writes one).
+#      A home config.yaml naming dashboard.basic_auth cannot turn the Webapp on
+#      without .env credentials (managed scope pins basic_auth to the env).
 #   7. The config.yaml seed is renamed into place, never visible half-written to the
 #      dashboard (which migrates whatever config.yaml it first sees).
 set -eu
@@ -201,6 +203,13 @@ mkdir -p "$home" && chown 10000:10000 "$home"
 printf 'API_SERVER_KEY=%s\n' "frontdoor-units-api-server-key-0123456789" > "$home/.env"
 chown 10000:10000 "$home/.env" && chmod 600 "$home/.env"
 export HERMES_HOME="$home" OPC_GATEWAY_LOG="$home/sup.log"
+if [ "$mode" = homecfg ]; then
+  # No credentials in the environment, but the home config (writable by the uid-10000 agent and by
+  # the dashboard's save_config) names a sign-in. Managed scope pins dashboard.basic_auth to the
+  # (empty) env, so this must not turn the Webapp on.
+  printf 'dashboard:\n  basic_auth:\n    username: opc\n    password: gate-pw\n' > "$home/config.yaml"
+  chown 10000:10000 "$home/config.yaml"
+fi
 if [ "$mode" = creds ]; then
   export HERMES_DASHBOARD_BASIC_AUTH_USERNAME=opc
   export HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH="$(/opt/hermes-src/.venv/bin/python -c 'from plugins.dashboard_auth.basic import hash_password; print(hash_password("gate-pw"))')"
@@ -243,6 +252,11 @@ printf '%s\n' "$r" | grep -qx "root=000" && printf '%s\n' "$r" | grep -qx "unava
   && printf '%s\n' "$r" | grep -qx "gateways=1" \
   || fail "Webapp without credentials: $(printf '%s' "$r" | tr '\n' ' ')"
 pass "Webapp without credentials: nothing on :9120, webapp unavailable, gateway still running"
+r="$(timeout 240 docker run --rm --network none -v "$T:/t" --entrypoint sh "$IMG" /t/gw.sh homecfg)" || fail "gateway (homecfg) run failed"
+printf '%s\n' "$r" | grep -qx "root=000" && printf '%s\n' "$r" | grep -qx "unavailable=yes" \
+  && ! printf '%s\n' "$r" | grep -qx "goodpw=200" && printf '%s\n' "$r" | grep -qx "gateways=1" \
+  || fail "home config.yaml dashboard.basic_auth must not enable the Webapp without .env credentials: $(printf '%s' "$r" | tr '\n' ' ')"
+pass "home config.yaml dashboard.basic_auth.{username,password} without .env credentials: still nothing on :9120 (managed scope pins basic_auth)"
 
 # ── 7. the config.yaml seed is never visible half-written ───────────────────
 # hermes-dashboard shares this home: it waits for config.yaml to appear, then
