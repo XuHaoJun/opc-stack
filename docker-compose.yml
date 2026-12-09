@@ -446,7 +446,10 @@ services:
       # drops EVERY turn as untrusted-writer. That is fail-closed by design, but
       # it must not be fail-silent: the provider logs a WARNING at construction
       # when this resolves empty (memory_tencentdb/__init__.py). SETUP.md says
-      # the same thing in the "Frontdoor memory hardening" bullet.
+      # the same thing in the "Frontdoor memory hardening" bullet. The warning
+      # keys on "no buzz: entry in the list" (not on an empty list), because
+      # the `webapp:owner` entry below is always present and would otherwise
+      # mask a missing Buzz owner.
       #
       # `webapp:owner` is appended unconditionally: the Webapp has exactly one
       # basic-login principal (the owner), so its turns are trusted as

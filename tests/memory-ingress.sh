@@ -289,6 +289,38 @@ print("ok")
 PY
 pass "provider projects trusted metadata, excludes assistant and never parses prompt text"
 
+# ── missing-Buzz-owner warning must not be masked by webapp:owner ──
+python3 - <<'PY' || fail "no-Buzz-owner warning regressed"
+import json, logging, os, sys, tempfile, types
+agent = types.ModuleType("agent")
+mp = types.ModuleType("agent.memory_provider")
+mp.MemoryProvider = type("MemoryProvider", (), {})
+sys.modules["agent"] = agent
+sys.modules["agent.memory_provider"] = mp
+sys.path.insert(0, "patches/hermes")
+from memory_tencentdb import MemoryTencentdbProvider
+
+owner = json.load(open("tests/fixtures/buzz-acp-prompt-blocks.json"))["identities"]["owner_hex"]
+records = []
+class H(logging.Handler):
+    def emit(self, r): records.append(r.getMessage())
+logging.getLogger().addHandler(H())
+logging.getLogger().setLevel(logging.WARNING)
+os.environ["MEMORY_TENCENTDB_CAPTURE_MODE"] = "projected"
+def warned(value):
+    del records[:]
+    os.environ["MEMORY_TRUSTED_WRITERS"] = value
+    with tempfile.TemporaryDirectory() as d:
+        os.environ["MEMORY_TENCENTDB_LOG_DIR"] = d
+        MemoryTencentdbProvider()
+    return any("no Buzz owner" in m for m in records)
+assert warned(",webapp:owner"), records
+assert warned(""), records
+assert not warned(owner + ",webapp:owner"), records
+print("ok")
+PY
+pass "projected mode warns when no Buzz owner is trusted, even with webapp:owner"
+
 # ── the ingress log stores metadata by default and rotates by date shard ──
 python3 - <<'PY' || fail "ingress log does not behave as specified"
 import sys, os, json, tempfile

@@ -470,7 +470,9 @@ class MemoryTencentdbProvider(MemoryProvider):
         self._trusted_writers = parse_trusted_writers(
             os.environ.get("MEMORY_TRUSTED_WRITERS") or ""
         )
-        if self._capture_mode == "projected" and not self._trusted_writers:
+        if self._capture_mode == "projected" and not any(
+            w.startswith("buzz:") for w in self._trusted_writers
+        ):
             # Total, permanent, and otherwise invisible: EVERY turn drops with
             # `untrusted-writer`, and the only trace is a JSONL row in a log
             # directory nobody reads. This is the state a clean install is in —
@@ -479,13 +481,17 @@ class MemoryTencentdbProvider(MemoryProvider):
             # live human row out of buzz-db. A machine nobody has signed into
             # yet has no such row, so passive capture is OFF until an operator
             # binds an owner. Say so once, loudly, at construction.
+            #
+            # Keyed on "no buzz: entry", not "list is empty": the compose default
+            # always appends webapp:owner, so the list is never empty, yet Buzz
+            # turns would still all drop.
             logger.warning(
-                "memory_tencentdb: capture_mode=projected with an EMPTY "
-                "MEMORY_TRUSTED_WRITERS — passive capture is off and every turn "
-                "will drop as untrusted-writer. Bind the agent owner "
-                "(scripts/set-buzz-agent-owner.sh <name-or-pubkey>) or set "
-                "MEMORY_TRUSTED_WRITERS to 64-char hex pubkeys "
-                "and/or <channel>:<principal> entries such as webapp:owner."
+                "memory_tencentdb: capture_mode=projected but MEMORY_TRUSTED_WRITERS "
+                "has no Buzz owner — every Buzz turn will drop as "
+                "untrusted-writer (passive capture from Buzz is off). Bind the "
+                "agent owner (scripts/set-buzz-agent-owner.sh <name-or-pubkey>) "
+                "or add a 64-char hex pubkey. A webapp:owner entry alone does "
+                "not cover Buzz."
             )
         self._user_id = _DEFAULT_USER_ID
         self._team_id = _DEFAULT_TEAM_ID
