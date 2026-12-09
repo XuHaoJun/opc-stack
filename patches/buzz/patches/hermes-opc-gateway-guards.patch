@@ -1,0 +1,112 @@
+diff --git a/hermes_cli/gateway_runtime.py b/hermes_cli/gateway_runtime.py
+index 5610712b..df3b7b50 100644
+--- a/hermes_cli/gateway_runtime.py
++++ b/hermes_cli/gateway_runtime.py
+@@ -494,6 +494,9 @@ def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None =
+     that a full-gateway caller (``idle_exit`` and ``sessions_only`` both False: Desktop, ``hermes webapp``)
+     replaces a ready sessions-only owner once, then starts the full gateway like an absent one.
+     """
++    from hermes_cli import opc_guards
++    if opc_guards.attach_only():
++        return opc_guards.attach_wait(profile_home, timeout)
+     import time
+     from hermes_cli.gateway_runtime_service import (
+         RuntimeStartError, discover_existing_gateway_service, remaining,
+diff --git a/hermes_cli/opc_guards.py b/hermes_cli/opc_guards.py
+new file mode 100644
+index 00000000..995c07b3
+--- /dev/null
++++ b/hermes_cli/opc_guards.py
+@@ -0,0 +1,63 @@
++"""OPC deployment guards: one supervised gateway per home, everything else only attaches or observes.
++
++In OPC the Chief-of-Staff gateway is started and kept alive by an external supervisor. Two other
++processes share its home and must never become a second owner of it:
++
++- the per-conversation ``hermes acp`` client (``OPC_HERMES_GATEWAY_ATTACH_ONLY=1``): every
++  ``ensure_gateway_runtime`` call only discovers the supervised gateway. A gateway that is coming up
++  or going away (``starting``/``draining``: a turn right after a container restart) is waited out,
++  never raced with a spawn, never replaced (no stale-owner or sessions-only upgrade).
++- the observer dashboard (``OPC_HERMES_DASHBOARD_OBSERVER=1``): no embedded chat (``/chat``,
++  ``/api/pty``, ``/api/ws``) and no session relay, so it neither hosts sessions nor starts a gateway.
++
++Both flags are read from the process environment only (set by compose / the acp wrapper), and only
++the exact value ``1`` switches a guard on.
++"""
++
++from __future__ import annotations
++
++import os
++import time
++from pathlib import Path
++from typing import TYPE_CHECKING
++
++if TYPE_CHECKING:
++    from hermes_cli.gateway_runtime import GatewayDiscovery
++
++OBSERVER_ENV = "OPC_HERMES_DASHBOARD_OBSERVER"
++ATTACH_ONLY_ENV = "OPC_HERMES_GATEWAY_ATTACH_ONLY"
++
++#: Owner states that settle by themselves: a cold boot, or a restart/idle drain in progress.
++_PENDING = frozenset({"starting", "draining"})
++_POLL_S = 0.5
++_PROBE_S = 2.0
++
++
++def observer() -> bool:
++    """This process is the observer dashboard: no embedded chat, no session relay."""
++    return os.environ.get(OBSERVER_ENV) == "1"
++
++
++def attach_only() -> bool:
++    """This process only attaches to the supervised gateway; it never starts or replaces one."""
++    return os.environ.get(ATTACH_ONLY_ENV) == "1"
++
++
++def attach_wait(profile_home: str | Path, timeout: float | None = None) -> GatewayDiscovery:
++    """Discover the gateway for *profile_home* until it is attachable, settles in a non-pending state,
++    or *timeout* (default ``DEFAULT_ENSURE_TIMEOUT``) runs out; the last verdict is returned as is.
++
++    Discovery only: nothing is spawned, stopped or replaced, whatever the verdict."""
++    from hermes_cli import gateway_runtime as rt
++
++    budget = rt.DEFAULT_ENSURE_TIMEOUT if timeout is None else max(float(timeout), 0.0)
++    deadline = time.monotonic() + budget
++    while True:
++        left = deadline - time.monotonic()
++        found = rt.discover_gateway_endpoint(profile_home, timeout=min(_PROBE_S, max(left, 0.05)))
++        if rt.attachable(found) or found.state not in _PENDING:
++            return found
++        left = deadline - time.monotonic()
++        if left <= 0:
++            return found
++        time.sleep(min(_POLL_S, left))
+diff --git a/hermes_cli/web_server.py b/hermes_cli/web_server.py
+index 4e9c2fdd..ea988901 100644
+--- a/hermes_cli/web_server.py
++++ b/hermes_cli/web_server.py
+@@ -289,7 +289,9 @@ def _ssh_runtime_intact() -> bool:
+ # In-browser Chat tab (/chat, /api/pty, /api/ws): always enabled. A module
+ # constant (not an inlined True) so the WS endpoints and SPA token injection
+ # share one testable seam.
+-_DASHBOARD_EMBEDDED_CHAT_ENABLED = True
++# OPC: off for the observer dashboard (every consumer reads this attribute per request).
++from hermes_cli import opc_guards
++_DASHBOARD_EMBEDDED_CHAT_ENABLED = not opc_guards.observer()
+ 
+ from hermes_cli.web_upload_limit import ChatFileUploadLimitMiddleware
+ 
+diff --git a/hermes_cli/web_server_session_relay.py b/hermes_cli/web_server_session_relay.py
+index 5a7cd9e1..d4b8c148 100644
+--- a/hermes_cli/web_server_session_relay.py
++++ b/hermes_cli/web_server_session_relay.py
+@@ -91,6 +91,9 @@ def hosted_rooms_on_gateway(app: Any) -> bool:
+ 
+ def start_session_relay(app: Any) -> SessionRelay | None:
+     """Called by the standalone lifespan: build the relay when ``_relay_wanted``."""
++    from hermes_cli import opc_guards
++    if opc_guards.observer():
++        return None
+     if not _relay_wanted(app):
+         return None
+     from hermes_constants import get_hermes_home
