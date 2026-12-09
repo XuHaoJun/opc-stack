@@ -433,7 +433,12 @@ set_env DEVENV_HTTP_PORT_COUNT "$PREVIEW_COUNT"
 set_env DEVENV_HTTP_PORT_RANGE_END "$PREVIEW_END"
 set_env OPC_PREVIEW_PORT_BASE "$SLICE_BASE"
 set_env OPC_PREVIEW_PORT_END "$SLICE_END"
-set_env DEVENV_HTTP_BIND "$HOST"
+# A port binding needs an address, and HOST is whatever the live relay URL names — a MagicDNS
+# name once the relay sits behind `tailscale serve` (wss://<machine>.ts.net). Compose refuses a
+# name there ("invalid IP address"), so resolve it; an address resolves to itself.
+BIND_ADDR="$(python3 -c 'import socket, sys; print(socket.gethostbyname(sys.argv[1]))' "$HOST" 2>/dev/null || true)"
+[ -n "$BIND_ADDR" ] || die "could not resolve '$HOST' (from the live BUZZ_RELAY_URL) to an address for DEVENV_HTTP_BIND"
+set_env DEVENV_HTTP_BIND "$BIND_ADDR"
 set_env PODENV_PORT_BASE "$PODENV_BASE"
 set_env PODENV_PORT_COUNT "$PODENV_COUNT"
 set_env PODENV_PORT_RANGE_END "$PODENV_END"
