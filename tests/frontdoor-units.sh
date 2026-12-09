@@ -19,6 +19,8 @@
 #   6. The resident gateway's Webapp: signed-in with credentials, off (and the
 #      gateway still up) without them; no api_server even when the home's .env
 #      carries a usable API_SERVER_KEY (hermes-dashboard's stage2-hook writes one).
+#   7. The config.yaml seed is renamed into place, never visible half-written to the
+#      dashboard (which migrates whatever config.yaml it first sees).
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -241,3 +243,30 @@ printf '%s\n' "$r" | grep -qx "root=000" && printf '%s\n' "$r" | grep -qx "unava
   && printf '%s\n' "$r" | grep -qx "gateways=1" \
   || fail "Webapp without credentials: $(printf '%s' "$r" | tr '\n' ' ')"
 pass "Webapp without credentials: nothing on :9120, webapp unavailable, gateway still running"
+
+# ── 7. the config.yaml seed is never visible half-written ───────────────────
+# hermes-dashboard shares this home: it waits for config.yaml to appear, then
+# runs upstream's stage2 config migration on it. A seed written in place exists
+# (empty) before its content lands; on a clean install the dashboard read that,
+# saw schema 0 and replaced the seed with a bare _config_version file. Run the
+# entrypoint's own seed block (host shell, no image) with a `cat` that records
+# whether config.yaml is already visible while the seed content is written.
+SEED_T="$(mktemp -d)"
+awk '/^if \[ ! -f "\$HH\/config.yaml" \]; then$/ {on=1} on {print} on && /^fi$/ {exit}' \
+  patches/buzz/frontdoor-entrypoint.sh > "$SEED_T/seed.sh"
+grep -q 'seeded \$HH/config.yaml' "$SEED_T/seed.sh" || { rm -rf "$SEED_T"; fail "config.yaml seed block not found in frontdoor-entrypoint.sh"; }
+# (the probe leaves a marker file: its stdout is the redirected seed itself)
+SEED_OUT="$(HH="$SEED_T/home" OPC_CONFIG_VERSION=57 OPENAI_MODEL=unit-model sh -c '
+  opc_yaml_quote() { printf "\"%s\"" "$1"; }
+  cat() { if [ -e "$HH/config.yaml" ]; then : > "$HH/../visible-during-write"; fi; command cat "$@"; }
+  OPC_FRONTDOOR_PROMPT="unit prompt"
+  . "$1" 2>/dev/null
+' sh "$SEED_T/seed.sh")"
+SEED_FILE="$(command cat "$SEED_T/home/config.yaml" 2>/dev/null || true)"
+SEED_LEFT="$(find "$SEED_T/home" -name '.config.yaml.opc-seed.*' | wc -l)"
+[ -e "$SEED_T/visible-during-write" ] && SEED_OUT="visible-during-write"
+rm -rf "$SEED_T"
+case "$SEED_OUT" in *visible-during-write*) fail "config.yaml is visible before the seed content is written (write it aside and rename)";; esac
+printf '%s\n' "$SEED_FILE" | grep -q '^  provider: memory_tencentdb$' && printf '%s\n' "$SEED_FILE" | grep -q '^  default: "unit-model"$' \
+  && [ "$SEED_LEFT" = 0 ] || fail "seeded config.yaml incomplete or temp file left behind ($SEED_LEFT)"
+pass "config.yaml seed lands whole (renamed into place; never visible empty to the dashboard)"

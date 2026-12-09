@@ -285,7 +285,13 @@ fi
 OPC_FRONTDOOR_PROMPT="You are a conversational chat assistant in the Buzz workspace. Reply directly and concisely, in the user's language. IMPORTANT: post every reply to the channel with the Buzz CLI: buzz messages send --reply-to EVENT_ID --content 'TEXT' (the event_id to anchor to is given in the context; omit --reply-to only for channel-root/broadcast posts). Do NOT explore the environment, read files, or run other tools unless the user explicitly asks you to."
 if [ ! -f "$HH/config.yaml" ]; then
     mkdir -p "$HH"
-    cat > "$HH/config.yaml" <<YAML
+    # Written aside and renamed into place: the dashboard (same home) waits for
+    # config.yaml to appear and then runs upstream's stage2 config migration on
+    # it. A `cat >` straight into config.yaml exists, empty, before its content
+    # lands; the dashboard caught that window on a clean install, read schema
+    # 0, "migrated" it to a bare _config_version file and erased this seed.
+    _opc_seed="$HH/.config.yaml.opc-seed.$$"
+    cat > "$_opc_seed" <<YAML
 _config_version: ${OPC_CONFIG_VERSION}
 agent:
   # Conversational default: answer directly; do NOT explore the environment
@@ -308,6 +314,8 @@ model:
   base_url: $(opc_yaml_quote "${OPENAI_BASE_URL:-https://opencode.ai/zen/go/v1}")
   default: $(opc_yaml_quote "${OPENAI_MODEL:-deepseek-v4.1-flash}")
 YAML
+    mv -f "$_opc_seed" "$HH/config.yaml"
+    unset _opc_seed
     echo "[frontdoor] seeded $HH/config.yaml (memory=tencentdb; model=${OPENAI_MODEL:-deepseek-v4.1-flash})"
 fi
 
