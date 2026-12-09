@@ -1,0 +1,64 @@
+{
+  "source": "derived-git.rs",
+  "compare_presence_only": [
+    "user.name"
+  ],
+  "placeholders": {
+    "<KEYDIR>": "/tmp/buzz-acp-git-* temp dir",
+    "<PUBKEY>": "agent 64-hex pubkey",
+    "<RELAY>": "relay URL (https scheme, no trailing slash) in credential scope keys",
+    "<HOST>": "relay host"
+  },
+  "env": {
+    "BUZZ_OUTPUT_FORMAT": "agent",
+    "HERMES_ACP_SKIP_CONFIGURED_MCP": "1",
+    "GIT_TERMINAL_PROMPT": "0",
+    "BUZZ_GIT_IDENTITY": "agent"
+  },
+  "git_config": [
+    [
+      "credential.<RELAY>/git.helper",
+      ""
+    ],
+    [
+      "credential.<RELAY>/git.helper",
+      "nostr"
+    ],
+    [
+      "credential.<RELAY>/git.useHttpPath",
+      "true"
+    ],
+    [
+      "user.name",
+      "npub156nlsup68mwxqf90jsc59ag4swgy4r0hfgs92ek0n4t7qtjywqzqwmesan"
+    ],
+    [
+      "user.email",
+      "<PUBKEY>@<HOST>"
+    ],
+    [
+      "gpg.format",
+      "x509"
+    ],
+    [
+      "gpg.x509.program",
+      "git-sign-nostr"
+    ],
+    [
+      "commit.gpgSign",
+      "true"
+    ],
+    [
+      "tag.gpgSign",
+      "true"
+    ],
+    [
+      "user.signingkey",
+      "<PUBKEY>"
+    ],
+    [
+      "nostr.keyfile",
+      "<KEYDIR>/.nostr-key"
+    ]
+  ]
+}
