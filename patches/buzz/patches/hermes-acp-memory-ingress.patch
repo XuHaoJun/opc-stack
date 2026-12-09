@@ -1,16 +1,20 @@
 diff --git a/acp_adapter/content.py b/acp_adapter/content.py
-index 17d07ed3..be3de64d 100644
+index 17d07ed3..fbd8f358 100644
 --- a/acp_adapter/content.py
 +++ b/acp_adapter/content.py
-@@ -280,3 +280,8 @@ def _content_blocks_to_openai_user_content(prompt: list[PromptBlock]) -> str | l
+@@ -280,3 +280,12 @@ def _content_blocks_to_openai_user_content(prompt: list[PromptBlock]) -> str | l
          return "\n".join(text_parts)
  
      return parts
 +
 +
 +def preserve_prompt_block_meta(prompt: list[PromptBlock]) -> list[dict[str, Any]]:
-+    """Carry per-block ACP provenance without reconstructing boundaries from text."""
-+    return [dict(meta) for block in prompt if (meta := getattr(block, "field_meta", None))]
++    """Carry per-block ACP provenance without reconstructing boundaries from text.
++
++    ``opc`` is gateway-stamped provenance (``gateway.opc_memory_stamp``), never a client's:
++    it is dropped here, and a block left with no other metadata is not forwarded."""
++    return [kept for block in prompt if (meta := getattr(block, "field_meta", None))
++            if (kept := {key: value for key, value in meta.items() if key != "opc"})]
 diff --git a/acp_adapter/gateway_media.py b/acp_adapter/gateway_media.py
 index 86060aa1..d74466ff 100644
 --- a/acp_adapter/gateway_media.py
@@ -125,7 +129,7 @@ index 4c2ec479..20a23529 100644
              # Every turn exit (early returns included): a machine session stops warming; a chat a
              # person types into keeps its budget of keep-alives while idle (prompt_cache_lifecycle).
 diff --git a/agent/memory_manager.py b/agent/memory_manager.py
-index f0a68b4e..b2fcd13e 100644
+index f0a68b4e..25732bb1 100644
 --- a/agent/memory_manager.py
 +++ b/agent/memory_manager.py
 @@ -487,12 +487,13 @@ class MemoryManager:
@@ -153,24 +157,24 @@ index f0a68b4e..b2fcd13e 100644
 -        optional_kwargs = {"messages": redacted_messages, "turn_author": turn_author}
 +        # Only event content is user text. Identities and provenance are not scrubbed.
 +        # Include content in the SAME fan-out pass so secrets learned in tool results
-+        # are also masked when repeated bare in the ACP metadata.
++        # are also masked when repeated bare in the ACP metadata. Both provenance
++        # namespaces are event content: Buzz's ``buzz`` and the gateway-stamped ``opc``.
++        def _events(meta):
++            return [(ns, meta[ns]["memoryEvents"]) for ns in ("buzz", "opc")
++                    if isinstance(meta.get(ns), dict) and isinstance(meta[ns].get("memoryEvents"), list)]
 +        ingress_contents = [
-+            event.get("content") for meta in (memory_ingress or [])
-+            if isinstance(meta, dict) and isinstance(meta.get("buzz"), dict)
-+            and isinstance(meta["buzz"].get("memoryEvents"), list)
-+            for event in meta["buzz"]["memoryEvents"] if isinstance(event, dict)
++            event.get("content") for meta in (memory_ingress or []) if isinstance(meta, dict)
++            for _, events in _events(meta) for event in events if isinstance(event, dict)
 +        ]
 +        clean_user_content, assistant_content, redacted_messages, redacted_contents = _redact_for_provider(
 +            clean_user_content, assistant_content, messages, ingress_contents)
 +        if memory_ingress is not None:
 +            contents = iter(redacted_contents)
 +            memory_ingress = [
-+                {**meta, "buzz": {**meta["buzz"], "memoryEvents": [
++                {**meta, **{ns: {**meta[ns], "memoryEvents": [
 +                    {**event, "content": next(contents)} if isinstance(event, dict) else event
-+                    for event in meta["buzz"]["memoryEvents"]
-+                ]}}
-+                if isinstance(meta, dict) and isinstance(meta.get("buzz"), dict)
-+                and isinstance(meta["buzz"].get("memoryEvents"), list) else meta
++                    for event in events
++                ]} for ns, events in _events(meta)}} if isinstance(meta, dict) else meta
 +                for meta in memory_ingress
 +            ]
 +        optional_kwargs = {
@@ -199,6 +203,52 @@ index bbe054cd..fbaa77b7 100644
                          title_user_message=title_user_message,
                          prelude=prelude,
                      )
+diff --git a/gateway/opc_memory_stamp.py b/gateway/opc_memory_stamp.py
+new file mode 100644
+index 00000000..d1d461e2
+--- /dev/null
++++ b/gateway/opc_memory_stamp.py
+@@ -0,0 +1,40 @@
++"""OPC: server-side memory provenance for turns the owner types into the Webapp.
++
++ACP turns from Buzz carry structural provenance (``_meta.buzz.memoryEvents``) that the
++memory plugin admits per trusted author. A Webapp turn has no such metadata, so the
++gateway stamps it here, at admission, from the connection's server-minted identity:
++only a ``basic`` (dashboard password) login counts as the owner typing. ``session-token``
++and ``server-internal`` are excluded because the agent itself can read the session token.
++
++This module is the only legitimate producer of the ``opc`` provenance namespace. Any
++``opc`` key a client sends is refused (:func:`refuse_client_opc`); the ACP adapter drops
++it from preserved block metadata before it is ever submitted.
++"""
++from typing import Any, Optional
++
++from persistence.core.errors import AuthorityRefusal
++
++OPC_NAMESPACE = 'opc'
++_STAMPED_PROVIDER = 'basic'
++
++
++def stamp(identity: dict, native_owner: bool, params: dict) -> Optional[list[dict[str, Any]]]:
++    """The ``memory_ingress`` a Webapp basic-login submission is admitted with, else None.
++
++    ``params`` are the client's original submit params; nothing in them but ``text`` shapes the
++    stamp (a client ``turn_author`` names nobody here: the login does)."""
++    if native_owner or identity.get('provider') != _STAMPED_PROVIDER or 'memory_ingress' in params:
++        return None
++    text = params.get('text')
++    if not isinstance(text, str) or not text:
++        return None
++    return [{OPC_NAMESPACE: {'memoryEvents': [
++        {'channel': 'webapp', 'principal': 'owner', 'role': 'trigger', 'content': text}]}}]
++
++
++def refuse_client_opc(params: dict) -> None:
++    """Refuse client-supplied ``memory_ingress`` that asserts ``opc`` provenance, from any
++    transport (the native owner included). Shape errors are left to admission."""
++    ingress = params.get('memory_ingress')
++    if isinstance(ingress, list) and any(isinstance(meta, dict) and OPC_NAMESPACE in meta for meta in ingress):
++        raise AuthorityRefusal('permission_denied')
 diff --git a/gateway/run_turn_runner.py b/gateway/run_turn_runner.py
 index b4f8e643..8237e718 100644
 --- a/gateway/run_turn_runner.py
@@ -257,10 +307,10 @@ index e403579e..39990e57 100644
  
  
 diff --git a/gateway/session_controls.py b/gateway/session_controls.py
-index 7a53ee26..b3660047 100644
+index 7a53ee26..7211f58e 100644
 --- a/gateway/session_controls.py
 +++ b/gateway/session_controls.py
-@@ -979,9 +979,13 @@ class AuthorityConnection:
+@@ -979,9 +979,15 @@ class AuthorityConnection:
              raise AuthorityRefusal('permission_denied', **SUBSCRIPTION_REQUIRED)
          forbidden = set(params) - {'session_id', 'text', 'submission_id', 'input_id', 'queued', 'attachments', 'finite', 'unattended',
                                     'hermes_launched', 'surface', 'voice_context', 'interrupted', 'voice_turn', 'display_kind', 'title_preview',
@@ -272,9 +322,20 @@ index 7a53ee26..b3660047 100644
 +            # Only the verified same-user native transport may carry Buzz provenance.
 +            # A public bearer/WebSocket caller cannot assert trusted event authorship.
 +            raise AuthorityRefusal('permission_denied')
++        from gateway.opc_memory_stamp import refuse_client_opc, stamp
++        refuse_client_opc(params)
          request_id = params.get('submission_id') or params.get('input_id')
          if not isinstance(request_id, str) or not request_id:
              raise AuthorityRefusal('invalid_params')
+@@ -991,6 +997,8 @@ class AuthorityConnection:
+         from gateway.session_cli_turn import submit_cli_turn_fields
+         payload = {'text': params.get('text'), **admit_finite(params, submitter=(self, ref)), **submit_surface_fields(params),
+                    **submit_display_fields(params), **submit_cli_turn_fields(params)}
++        if (stamped := stamp(self._identity, self.native_owner, params)) is not None:
++            payload['memory_ingress'] = stamped
+         if 'attachments' in params:
+             payload['attachments'] = params['attachments']
+         elif use_staged_images and not self.explicit_attachments_client():
 diff --git a/run_agent.py b/run_agent.py
 index 4a46e8ff..70c7ecc6 100644
 --- a/run_agent.py

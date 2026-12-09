@@ -39,7 +39,7 @@ from gateway.session_controls import AuthorityConnection  # noqa: E402
 
 
 def connection(native_owner):
-    return SimpleNamespace(subscriptions={'s'}, native_owner=native_owner, client=None,
+    return SimpleNamespace(subscriptions={'s'}, native_owner=native_owner, client=None, _identity={},
                            explicit_attachments_client=lambda: True)
 
 
