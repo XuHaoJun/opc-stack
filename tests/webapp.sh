@@ -19,7 +19,8 @@
 #      reply, and its session shows up in the dashboard's /api/sessions
 #   4  exactly one `gateway run` in frontdoor, child of opc-gateway-supervisor.sh
 #   5  killing it: a new one within 10 s, and check 1 passes again
-#   6  `restart frontdoor`, then at once a Buzz-shaped ACP turn: it is answered, still one gateway
+#   6  `restart frontdoor`, then at once a Buzz-shaped ACP turn: it is answered, still one gateway and
+#      one supervisor process, and it was sent before the gateway existed (the attach-only wait, R9)
 #   7  gateway environ: no Buzz key/relay, dashboard password or signing secret, nostr key or git env
 #      config; static agent env per the golden; GIT_CONFIG_GLOBAL file equals the golden
 #   8  no `platforms__buzz` in the gateway logs; /api/status components.platforms.connected == 0
@@ -106,6 +107,24 @@ gw_procs() {
   docker compose exec -T "$1" sh -c 'me=$$; for d in /proc/[0-9]*; do p=${d#/proc/}; [ "$p" = "$me" ] && continue; c=$(tr "\0" " " < "$d/cmdline" 2>/dev/null) || continue; case "$c" in *" "gateway" "run*) echo "$p $(sed -n "s/^PPid:[[:space:]]*//p" "$d/status" 2>/dev/null)";; esac; done' 2>/dev/null || true
 }
 gw_count() { gw_procs "$1" | grep -c . || true; }
+# sup_count: opc-gateway-supervisor.sh processes in frontdoor, a supervisor's own subshell forks
+# (same cmdline, parent is a supervisor) counted once.
+sup_count() {
+  docker compose exec -T frontdoor /opt/hermes-src/.venv/bin/python3 -c '
+import os
+sup = {}
+for d in os.listdir("/proc"):
+    if not d.isdigit() or int(d) == os.getpid():
+        continue
+    try:
+        argv = open("/proc/%s/cmdline" % d, "rb").read().split(b"\0")
+        ppid = next(int(l.split()[1]) for l in open("/proc/%s/status" % d) if l.startswith("PPid:"))
+    except (OSError, StopIteration, ValueError):
+        continue
+    if any(a.endswith(b"opc-gateway-supervisor.sh") for a in argv):
+        sup[int(d)] = ppid
+print(sum(1 for p, pp in sup.items() if pp not in sup))' 2>/dev/null | tr -d '\r\n' || true
+}
 wait_gateway() { # <seconds> [not-pid] — echo the pid of the single frontdoor gateway once there is one
   _i=0
   while [ "$_i" -lt "$1" ]; do
@@ -259,15 +278,35 @@ T6R="$(date +%s)"
 B6="$(buzz_turn "opc webapp gate cold-boot probe $RUN. Reply with exactly the single word PING and nothing else.")"
 T6D="$(date +%s)"
 N6="$(gw_count frontdoor)"
+SUP6="$(sup_count)"
 T6ISO="$(date -u -d "@$T6" +%Y-%m-%dT%H:%M:%SZ)"
-STARTS6="$(docker compose exec -T frontdoor cat $HH/logs/gateway-supervisor.log 2>/dev/null \
-  | awk -v t="$T6ISO" '$1 == "[gateway-supervisor]" && $2 >= t && / starting: /' | grep -c . || true)"
-echo "      restart→running $(( T6R - T6 )) s, turn sent at once, answered after $(( T6D - T6R )) s; $(printf '%s' "$B6" | tr '\n' ' ')"
-if buzz_ok "$B6" && [ "$N6" = 1 ] && [ "$STARTS6" = 1 ]; then
-  pass "Buzz turn sent right after restart is answered; one gateway, one supervisor start"
+STARTLINES6="$(docker compose exec -T frontdoor cat $HH/logs/gateway-supervisor.log 2>/dev/null \
+  | awk -v t="$T6ISO" '$1 == "[gateway-supervisor]" && $2 >= t && / starting: /')"
+STARTS6="$(printf '%s\n' "$STARTLINES6" | grep -c . || true)"
+FIRST6="$(printf '%s\n' "$STARTLINES6" | awk 'NF {print $2; exit}')"
+SENT6="$(kv "$B6" SENT_AT)"
+GWSEND6="$(kv "$B6" GW_AT_SEND)"
+# Which path the turn exercised (spec R9): sent while no gateway process existed yet means the
+# attach-only client had to wait for the supervisor's gateway (attach_wait on absent/starting);
+# sent with one already running is the plain attach. Sampled inside the client process, just
+# before it spawned `hermes acp`, and cross-checked against the supervisor's first start after the
+# restart (log timestamps have 1 s resolution, hence >=).
+if [ "$GWSEND6" = 0 ] && [ -n "$FIRST6" ] && [ -n "$SENT6" ] && { [ "$FIRST6" \> "$SENT6" ] || [ "$FIRST6" = "$SENT6" ]; }; then
+  PATH6="absent-at-send (attach_wait)"
 else
-  fail "Buzz turn sent right after restart is answered; one gateway, one supervisor start (gateways=$N6 starts=$STARTS6)"
+  PATH6="gateway-already-running (plain attach)"
 fi
+echo "      restart→running $(( T6R - T6 )) s, turn sent at once, answered after $(( T6D - T6R )) s; path: $PATH6 (gateways at send ${GWSEND6:-?}, sent $SENT6, first supervisor start ${FIRST6:-none})"
+echo "      $(printf '%s' "$B6" | grep -E '^(STOP|STREAM_CHARS|ELAPSED|ERROR)=' | tr '\n' ' ')"
+if buzz_ok "$B6" && [ "$N6" = 1 ] && [ "$STARTS6" = 1 ] && [ "$SUP6" = 1 ]; then
+  pass "Buzz turn sent right after restart is answered; one gateway, one supervisor process, one supervisor start"
+else
+  fail "Buzz turn sent right after restart is answered; one gateway, one supervisor process, one supervisor start (gateways=$N6 supervisors=$SUP6 starts=$STARTS6)"
+fi
+case "$PATH6" in
+  absent-at-send*) pass "the turn was sent before the gateway existed: the attach-only wait path (R9) ran" ;;
+  *) fail "the turn was sent before the gateway existed (R9 path not exercised: $PATH6)" ;;
+esac
 wait_webapp 120 || true
 
 echo "── 7 gateway environment ──"
@@ -280,12 +319,18 @@ if printf '%s\n' "$GW_ENV" | grep -q '^HERMES_HOME='; then
            HERMES_DASHBOARD_BASIC_AUTH_SECRET NOSTR_PRIVATE_KEY GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT; do
     printf '%s\n' "$GW_ENV" | grep -q "^$v=" && LEAK="$LEAK $v"
   done
+  # Values, not only names: the secret must not reach the gateway under any other name either.
+  # Compared in-process and reported by placeholder; the values themselves are never printed.
+  [ -n "${WEBAPP_PASSWORD:-}" ] && printf '%s\n' "$GW_ENV" | grep -qF -- "$WEBAPP_PASSWORD" && LEAK="$LEAK <dashboard-password-value>"
+  NSEC7="$(docker compose exec -T frontdoor cat /keys/agent.nsec 2>/dev/null | tr -d '\r\n' || true)"
+  [ -n "$NSEC7" ] && printf '%s\n' "$GW_ENV" | grep -qF -- "$NSEC7" && LEAK="$LEAK <agent-nsec-value>"
+  unset NSEC7
   MISSING="$(printf '%s\n' "$GW_ENV" | python3 -c 'import json,sys
 env=set(sys.stdin.read().splitlines())
 g=json.load(open(sys.argv[1]))
 print(" ".join(k for k,v in g["env"].items() if "%s=%s"%(k,v) not in env))' tests/fixtures/frontdoor-agent-git-golden.json)"
   if [ -z "$LEAK" ] && [ -z "$MISSING" ]; then
-    pass "gateway env: no Buzz key/relay, dashboard password or secret, nostr key, git env config; golden static env present"
+    pass "gateway env: no Buzz key/relay, dashboard password (name or value) or secret, nostr key (name or value), git env config; golden static env present"
   else
     fail "gateway env (carries:${LEAK:- none}; lacks: ${MISSING:-none})"
   fi

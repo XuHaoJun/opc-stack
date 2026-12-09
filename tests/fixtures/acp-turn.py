@@ -6,11 +6,15 @@
 Runs inside the frontdoor container. buzz-acp spawns `/usr/local/libexec/hermes acp` as root
 (the wrapper drops to uid 10000 and marks the client attach-only), speaks ACP over stdio, and the
 turn runs in the resident gateway. This does exactly that and prints KEY=value lines:
-STOP (stop reason), STREAM_CHARS (streamed reply text), SESSION (ACP session id), ELAPSED, ERROR.
+STOP (stop reason), STREAM_CHARS (streamed reply text), SESSION (ACP session id), ELAPSED, ERROR,
+and, sampled in-process just before the client is spawned (no docker exec latency in between):
+GW_AT_SEND (processes running `gateway run`), SUP_AT_SEND (opc-gateway-supervisor.sh processes,
+subshell forks of one supervisor counted once) and SENT_AT (UTC, seconds).
 Same round trip as tests/memory-scope.sh's acp_reply, but through the wrapper, so an
 attach-only regression (the client starting its own gateway) is visible to the caller.
 """
 import asyncio
+import os
 import sys
 import time
 
@@ -83,6 +87,33 @@ async def go():
             pass
 
 
+def _procs():
+    """(pid, ppid, argv) for every process; a vanished pid is skipped."""
+    out = []
+    for d in os.listdir("/proc"):
+        if not d.isdigit() or int(d) == os.getpid():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % d, "rb") as f:
+                argv = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+            with open("/proc/%s/status" % d) as f:
+                ppid = next(int(l.split()[1]) for l in f if l.startswith("PPid:"))
+        except (OSError, StopIteration, ValueError):
+            continue
+        out.append((int(d), ppid, argv))
+    return out
+
+
+def _sample():
+    procs = _procs()
+    gw = sum(1 for _, _, a in procs if any(a[i:i + 2] == ["gateway", "run"] for i in range(len(a))))
+    sup = {p for p, _, a in procs if any(x.endswith("opc-gateway-supervisor.sh") for x in a)}
+    top = [p for p, pp, a in procs if p in sup and pp not in sup]
+    return gw, len(top)
+
+
+GW_AT_SEND, SUP_AT_SEND = _sample()
+SENT_AT = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 t0 = time.time()
 err = ""
 sid = stop = ""
@@ -95,3 +126,6 @@ print("STREAM_CHARS=%d" % len("".join(chunks)))
 print("SESSION=%s" % sid)
 print("ELAPSED=%d" % int(time.time() - t0))
 print("ERROR=%s" % err.replace("\n", " "))
+print("GW_AT_SEND=%d" % GW_AT_SEND)
+print("SUP_AT_SEND=%d" % SUP_AT_SEND)
+print("SENT_AT=%s" % SENT_AT)
