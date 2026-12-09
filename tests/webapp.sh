@@ -291,7 +291,7 @@ GWSEND6="$(kv "$B6" GW_AT_SEND)"
 # sent with one already running is the plain attach. Sampled inside the client process, just
 # before it spawned `hermes acp`, and cross-checked against the supervisor's first start after the
 # restart (log timestamps have 1 s resolution, hence >=).
-if [ "$GWSEND6" = 0 ] && [ -n "$FIRST6" ] && [ -n "$SENT6" ] && { [ "$FIRST6" \> "$SENT6" ] || [ "$FIRST6" = "$SENT6" ]; }; then
+if [ "$GWSEND6" = 0 ] && [ -n "$FIRST6" ] && [ -n "$SENT6" ] && awk -v a="$FIRST6" -v b="$SENT6" 'BEGIN { exit !(a >= b) }'; then
   PATH6="absent-at-send (attach_wait)"
 else
   PATH6="gateway-already-running (plain attach)"
