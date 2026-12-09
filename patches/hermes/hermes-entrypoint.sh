@@ -821,4 +821,27 @@ fi
 # at boot keeps ownership deterministic even on pre-existing volumes.
 chown -R "${HERMES_UID:-10000}:${HERMES_GID:-10000}" "$HH" 2>/dev/null || true
 
+# The dashboard observes the frontdoor's home; the frontdoor entrypoint is the
+# one that seeds its config.yaml (memory=tencentdb, the .env model). Upstream's
+# stage2 hook, run by the dispatch below, copies cli-config.yaml.example into
+# any home that has no config.yaml yet. On a clean install the dashboard boots
+# while the frontdoor is still in its first-boot mise install, so without this
+# wait the template wins the race: the frontdoor then finds a config.yaml,
+# skips its seed, and the chief runs with no memory provider and the
+# template's model (every turn fails). Wait for the owner instead; past the
+# bound, exit and let the restart policy try again rather than seed it.
+if opc_is_dashboard_container "$@" && [ ! -f "$HH/config.yaml" ]; then
+    _opc_wait="${OPC_DASHBOARD_HOME_WAIT_S:-900}"
+    echo "[hermes] dashboard: waiting up to ${_opc_wait}s for the frontdoor to seed $HH/config.yaml"
+    while [ ! -f "$HH/config.yaml" ] && [ "$_opc_wait" -gt 0 ]; do
+        sleep 1
+        _opc_wait=$((_opc_wait - 1))
+    done
+    if [ ! -f "$HH/config.yaml" ]; then
+        echo "[hermes] dashboard: $HH/config.yaml still missing; exiting so it is never seeded from the upstream template (restart policy retries)" >&2
+        exit 1
+    fi
+    unset _opc_wait
+fi
+
 exec /opt/hermes/docker/entrypoint-dispatch.sh "$@"

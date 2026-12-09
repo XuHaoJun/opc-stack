@@ -23,7 +23,9 @@ for name, function in [('opc-nix-seed.sh', 'opc_nix_seed'),
                        ('opc-gh-seed.sh', 'opc_gh_seed')]:
     Path('/usr/local/bin', name).write_text(function + '() { :; }\n')
 dispatch = Path('/opt/hermes/docker/entrypoint-dispatch.sh')
-dispatch.write_text('#!/bin/sh\nexit 0\n')
+# Marks that the entrypoint reached upstream's dispatch (whose stage2 hook copies
+# cli-config.yaml.example into a home with no config.yaml).
+dispatch.write_text('#!/bin/sh\n: > "$HERMES_HOME/.dispatch-reached"\nexit 0\n')
 dispatch.chmod(0o755)
 Path('/keys').mkdir(exist_ok=True)
 for name in ('paperclip-api.key', 'tencentdb-admin-user-id', 'scientist.nsec'):
@@ -33,14 +35,15 @@ with tempfile.TemporaryDirectory(prefix='opc-startup-regression-') as directory:
     root = Path(directory)
     root.chmod(0o755)
 
-    def boot(home, command, model, key, base):
+    def boot(home, command, model, key, base, expect_rc=0, **extra):
         home.mkdir(exist_ok=True)
         env = dict(os.environ, HERMES_HOME=str(home), OPENAI_MODEL=model,
                    OPENAI_API_KEY=key, OPENAI_BASE_URL=base,
-                   HERMES_SCIENTIST_API_KEY='fixture-listener-key-123456')
+                   HERMES_SCIENTIST_API_KEY='fixture-listener-key-123456', **extra)
         result = subprocess.run(['/usr/local/bin/hermes-entrypoint.sh', command], env=env,
                                 capture_output=True, text=True, timeout=90)
-        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert result.returncode == expect_rc, (result.returncode, result.stdout, result.stderr)
+        return result
 
     front = root / 'frontdoor'
     front.mkdir()
@@ -57,9 +60,34 @@ with tempfile.TemporaryDirectory(prefix='opc-startup-regression-') as directory:
     print('PASS dashboard preserves frontdoor model, endpoint and scoped credentials')
 
     empty = root / 'empty-frontdoor'
-    boot(empty, 'dashboard', 'shared-model', 'fixture-stack-key', 'https://new.invalid/v1')
+    result = boot(empty, 'dashboard', 'shared-model', 'fixture-stack-key', 'https://new.invalid/v1',
+                  expect_rc=1, OPC_DASHBOARD_HOME_WAIT_S='2')
     assert not (empty / 'config.yaml').exists()
     print('PASS dashboard does not claim fresh frontdoor model ownership')
+    # Clean install: the dashboard boots during the frontdoor's first-boot mise
+    # install. Reaching dispatch with no config.yaml lets stage2 seed the upstream
+    # template, and the frontdoor then skips its own seed (no memory provider,
+    # template model). The dashboard must wait for the owner, never dispatch first.
+    assert not (empty / '.dispatch-reached').exists(), result.stdout
+    assert 'still missing' in result.stderr, result.stderr
+    print('PASS dashboard never dispatches (upstream template seed) into an unseeded frontdoor home')
+    late = root / 'late-frontdoor'
+    late.mkdir()
+    waiter = subprocess.Popen(['/usr/local/bin/hermes-entrypoint.sh', 'dashboard'],
+        env=dict(os.environ, HERMES_HOME=str(late), OPENAI_MODEL='shared-model',
+                 OPENAI_API_KEY='fixture-stack-key', OPENAI_BASE_URL='https://new.invalid/v1',
+                 OPC_DASHBOARD_HOME_WAIT_S='60'),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    import time
+    time.sleep(3)
+    assert waiter.poll() is None and not (late / '.dispatch-reached').exists()
+    owner_seed = '_config_version: 57\nmemory:\n  provider: memory_tencentdb\n'
+    (late / 'config.yaml').write_text(owner_seed)
+    out, err = waiter.communicate(timeout=60)
+    assert waiter.returncode == 0, (out, err)
+    assert (late / '.dispatch-reached').exists(), (out, err)
+    assert 'memory_tencentdb' in (late / 'config.yaml').read_text()
+    print('PASS dashboard dispatches once the frontdoor has seeded its config.yaml')
 
     gateway = root / 'gateway'
     boot(gateway, 'gateway', '@cf/meta/llama-3.1-8b-instruct',
