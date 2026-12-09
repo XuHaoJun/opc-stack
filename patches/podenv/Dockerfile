@@ -10,7 +10,13 @@
 #
 # Build via compose service `podenv` (context ./patches/podenv) or:
 #   docker build -t opc/podenv:local -f patches/podenv/Dockerfile patches/podenv
-FROM quay.io/podman/stable@sha256:8923deffca4caa8338b5dd4f553a86736f2aab424a4743827fccce632fecd750
+# Pinned to the podman VERSION tag plus its index digest. The original pin (a digest of the
+# rolling `stable` tag, podman 5.8.4) was garbage-collected by quay, which broke every clean
+# build; `stable` itself has since moved to podman 6. v5.8.4 is the same podman the stack was
+# measured with, and its containers.conf differs from containers.conf here only in `netns`.
+# If this digest disappears too, re-resolve the same tag: docker buildx imagetools inspect
+# quay.io/podman/stable:v5.8.4
+FROM quay.io/podman/stable:v5.8.4@sha256:3c99be9108dacd2b25d2f343c91386abd14a5ceaca68aa3e8d7f6ee2ebd50a16
 
 # The socket's access gate is its OWNER uid, which must equal paperclip's
 # runtime `node` user. Assert it at BUILD time so an upstream image that
