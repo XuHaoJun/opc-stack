@@ -69,7 +69,7 @@ mise install, dashboard 先到就把模板寫進 frontdoor home, frontdoor 於�
 參謀長沒有 memory provider、模型是模板的 `anthropic/claude-opus-4.6`, 每個 Buzz turn 都
 `Internal error`。`hermes-entrypoint.sh` 的 dashboard 分支因此在 dispatch 前等待
 (`OPC_DASHBOARD_HOME_WAIT_S`, 預設 900s, 逾時 exit 交給 restart policy, 絕不自己 seed)。
-`tests/hermes-model-startup.py` 釘住。已中招的 home: 把 `config.yaml` 移開後重啟 frontdoor。
+dashboard 一看到檔案就跑 stage2 config migration, 所以 frontdoor 的 seed **必須寫到暫存檔再 rename** —— 直接 `cat >` 會先出現一個空檔, dashboard 讀到 schema 0 就把它「migrate」成只剩 `_config_version` 的檔 (實際在 rehearsal 發生過)。`tests/hermes-model-startup.py` 與 `tests/frontdoor-units.sh` 第 7 項釘住。已中招的 home: 把 `config.yaml` 移開後重啟 frontdoor。
 
 ## Multiplex provider 與 profile reconcile
 
