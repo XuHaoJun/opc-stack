@@ -138,7 +138,7 @@ from ingress import project
 
 FX = json.load(open("tests/fixtures/buzz-acp-prompt-blocks.json"))
 ID = FX["identities"]
-TRUSTED = {ID["owner_hex"]}
+TRUSTED = {"buzz:" + ID["owner_hex"]}
 SC = FX["scenarios"]
 
 def metas(name):
@@ -221,6 +221,31 @@ assert p.capture is None and [d.reason for d in p.drops] == ["untrusted-writer"]
 print("ok")
 PY
 pass "projector: protocol-only boundary, per-event policy, text never evidence"
+
+python3 - <<'PY' || fail "channel-qualified trusted writers / opc namespace failed a case"
+import sys
+sys.path.insert(0, "patches/hermes/memory_tencentdb")
+from ingress import parse_trusted_writers, project
+H = "a" * 64
+assert parse_trusted_writers(f"{H.upper()}, webapp:owner,bad entry") == {f"buzz:{H}", "webapp:owner"}
+assert parse_trusted_writers("") == set()
+buzz = [{"buzz": {"memoryEvents": [{"authorPubkey": H, "role": "trigger", "content": "b1"}]}}]
+web = [{"opc": {"memoryEvents": [{"channel": "webapp", "principal": "owner", "role": "trigger", "content": "w1"}]}}]
+assert project(buzz, {f"buzz:{H}"}).capture == "b1"
+assert project(web, {"webapp:owner"}).capture == "w1"
+assert project(web, {f"buzz:{H}"}).capture is None
+assert project(web, {"buzz:owner"}).capture is None
+spoof = [{"opc": {"memoryEvents": [{"channel": "buzz", "principal": H.upper(), "role": "trigger", "content": "x"}]}}]
+assert project(spoof, {f"buzz:{H}"}).capture == "x"
+p = project([{"opc": {"memoryEvents": [{"role": "trigger", "content": "y"}]}}], {"webapp:owner"})
+assert p.drops[0].reason == "no-principal", p.drops
+both = [{"buzz": buzz[0]["buzz"], "opc": web[0]["opc"]}]
+assert project(both, {f"buzz:{H}", "webapp:owner"}).capture == "b1\nw1"
+d = project(web, set()).drops[0]
+assert d.reason == "untrusted-writer" and d.channel == "webapp", d
+print("ok")
+PY
+pass "channel-qualified writers: buzz back-compat, webapp:owner, no cross-channel trust"
 
 # ── provider capture is metadata-only and immutable-pubkey based ──
 python3 - <<'PY' || fail "provider projected capture policy regressed"

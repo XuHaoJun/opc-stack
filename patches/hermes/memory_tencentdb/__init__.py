@@ -40,6 +40,7 @@ from typing import Any, Dict, List, Optional
 from agent.memory_provider import MemoryProvider
 
 from .client import MemoryTencentdbSdkClient
+from .ingress import parse_trusted_writers
 from .recall import recent_only
 from .supervisor import GatewaySupervisor
 
@@ -464,12 +465,11 @@ class MemoryTencentdbProvider(MemoryProvider):
         self._capture_mode = (
             os.environ.get("MEMORY_TENCENTDB_CAPTURE_MODE") or "full"
         ).strip().lower()
-        # Immutable hex pubkeys, comma-separated. Human-readable handles are attacker-chosen.
-        self._trusted_writers = {
-            w.strip().lower()
-            for w in (os.environ.get("MEMORY_TRUSTED_WRITERS") or "").split(",")
-            if w.strip()
-        }
+        # Comma-separated: bare 64-hex Buzz pubkeys, or `<channel>:<principal>` (e.g.
+        # `webapp:owner`). Human-readable Buzz handles are attacker-chosen.
+        self._trusted_writers = parse_trusted_writers(
+            os.environ.get("MEMORY_TRUSTED_WRITERS") or ""
+        )
         if self._capture_mode == "projected" and not self._trusted_writers:
             # Total, permanent, and otherwise invisible: EVERY turn drops with
             # `untrusted-writer`, and the only trace is a JSONL row in a log
@@ -484,7 +484,8 @@ class MemoryTencentdbProvider(MemoryProvider):
                 "MEMORY_TRUSTED_WRITERS — passive capture is off and every turn "
                 "will drop as untrusted-writer. Bind the agent owner "
                 "(scripts/set-buzz-agent-owner.sh <name-or-pubkey>) or set "
-                "MEMORY_TRUSTED_WRITERS to 64-char hex pubkeys."
+                "MEMORY_TRUSTED_WRITERS to 64-char hex pubkeys "
+                "and/or <channel>:<principal> entries such as webapp:owner."
             )
         self._user_id = _DEFAULT_USER_ID
         self._team_id = _DEFAULT_TEAM_ID

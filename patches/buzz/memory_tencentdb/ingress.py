@@ -35,12 +35,20 @@ Policy (spec §5):
 
 Anything unrecognised fails closed: drop the memory, never widen trust.
 """
+import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set
 
-# `_meta.buzz.memoryEvents` — see the frozen contract in the spec (§3).
+# `_meta.buzz.memoryEvents` — see the frozen contract in the spec (§3). Other channels
+# (the Webapp) use the sibling `_meta.opc.memoryEvents` with explicit `channel`/`principal`.
 _META_NAMESPACE = "buzz"
+_OPC_NAMESPACE = "opc"
 _META_KEY = "memoryEvents"
+_BUZZ_CHANNEL = "buzz"
+_CHANNEL_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
+
+logger = logging.getLogger(__name__)
 
 # `batch.events` are the messages that triggered this turn; `batch.cancelled_events` are
 # earlier ones re-delivered after a cancelled turn (and may be re-delivered again, which
@@ -61,6 +69,7 @@ class Drop:
     sender_pubkey: Optional[str] = None
     event_id: Optional[str] = None
     channel_id: Optional[str] = None
+    channel: Optional[str] = None
 
 
 @dataclass
@@ -69,10 +78,10 @@ class Projection:
     drops: List[Drop] = field(default_factory=list)
 
 
-def _events(meta: Any) -> List[Any]:
+def _events(meta: Any, namespace: str) -> List[Any]:
     if not isinstance(meta, dict):
         return []
-    payload = meta.get(_META_NAMESPACE)
+    payload = meta.get(namespace)
     if not isinstance(payload, dict):
         return []
     events = payload.get(_META_KEY)
@@ -89,6 +98,47 @@ def _hex(value: Any) -> Optional[str]:
     return candidate
 
 
+def _opc_identity(event: Dict[str, Any]) -> Optional[tuple]:
+    """(channel, principal) from an `opc` event, or None when either is unusable."""
+    channel, principal = event.get("channel"), event.get("principal")
+    if not isinstance(channel, str) or not isinstance(principal, str):
+        return None
+    channel = channel.strip().lower()
+    principal = principal.strip().lower()
+    if not _CHANNEL_RE.match(channel) or not principal:
+        return None
+    if channel == _BUZZ_CHANNEL:
+        principal = _hex(principal)
+        if principal is None:
+            return None
+    return channel, principal
+
+
+def parse_trusted_writers(raw: str) -> Set[str]:
+    """Parse MEMORY_TRUSTED_WRITERS into `<channel>:<principal>` keys.
+
+    A bare 64-hex entry is a Buzz pubkey (back-compat) -> `buzz:<hex>`. Anything that is
+    neither that nor a valid `<channel>:<principal>` is dropped with a warning.
+    """
+    writers: Set[str] = set()
+    for entry in (raw or "").split(","):
+        entry = entry.strip().lower()
+        if not entry:
+            continue
+        if _hex(entry):
+            writers.add(f"{_BUZZ_CHANNEL}:{entry}")
+            continue
+        channel, sep, principal = entry.partition(":")
+        if sep and _CHANNEL_RE.match(channel) and principal.strip():
+            if channel == _BUZZ_CHANNEL and not _hex(principal):
+                logger.warning("memory ingress: ignoring invalid buzz trusted writer %r", entry)
+                continue
+            writers.add(f"{channel}:{principal.strip()}")
+            continue
+        logger.warning("memory ingress: ignoring invalid MEMORY_TRUSTED_WRITERS entry %r", entry)
+    return writers
+
+
 def _text(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
@@ -99,9 +149,12 @@ def project(metas: List[Any], trusted_writers: Set[str]) -> Projection:
     ``metas`` is the per-block ``_meta`` payload list the ACP sidecar handed over, in
     block order — nothing else. Never pass prompt text.
     """
-    candidates: List[Any] = []
+    candidates: List[tuple] = []
     for meta in metas:
-        candidates.extend(_events(meta))
+        for event in _events(meta, _META_NAMESPACE):
+            candidates.append((_META_NAMESPACE, event))
+        for event in _events(meta, _OPC_NAMESPACE):
+            candidates.append((_OPC_NAMESPACE, event))
 
     if not candidates:
         # Heartbeat, a non-Buzz lane, or a Buzz build without the metadata: there is no
@@ -110,25 +163,31 @@ def project(metas: List[Any], trusted_writers: Set[str]) -> Projection:
 
     captures: List[str] = []
     drops: List[Drop] = []
-    for event in candidates:
+    for namespace, event in candidates:
         if not isinstance(event, dict):
             drops.append(Drop("malformed-event"))
             continue
         content = _text(event.get("content"))
-        author = _hex(event.get("authorPubkey"))
+        if namespace == _META_NAMESPACE:
+            channel: Optional[str] = _BUZZ_CHANNEL
+            principal = _hex(event.get("authorPubkey"))
+        else:
+            ident = _opc_identity(event)
+            channel, principal = ident if ident else (None, None)
         drop = Drop(
             "unknown-role",
             content=content,
-            sender_pubkey=author,
+            sender_pubkey=principal if channel == _BUZZ_CHANNEL else None,
             event_id=_text(event.get("eventId")) or None,
             channel_id=_text(event.get("channelId")) or None,
+            channel=channel,
         )
         role = event.get("role")
         if role != _TRIGGER_ROLE:
             drop.reason = "prior-event" if role == _PRIOR_ROLE else "unknown-role"
-        elif author is None:
-            drop.reason = "no-author-pubkey"
-        elif author not in trusted_writers:
+        elif principal is None:
+            drop.reason = "no-author-pubkey" if namespace == _META_NAMESPACE else "no-principal"
+        elif f"{channel}:{principal}" not in trusted_writers:
             drop.reason = "untrusted-writer"
         elif not content.strip():
             drop.reason = "empty-content"
