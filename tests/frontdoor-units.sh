@@ -17,7 +17,8 @@
 #      config for the gateway.
 #   5. Image contents: managed scope, Webapp bundle, git helper links, guards module.
 #   6. The resident gateway's Webapp: signed-in with credentials, off (and the
-#      gateway still up) without them.
+#      gateway still up) without them; no api_server even when the home's .env
+#      carries a usable API_SERVER_KEY (hermes-dashboard's stage2-hook writes one).
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -76,39 +77,9 @@ check_gitconfig() {
   [ "$(cat "$T/$_case.incl")" = "git@github.com:" ] \
     || fail "$_case: entry from the included global is not visible through the agent config"
 
-  python3 - "$GOLDEN" "$T/$_case.list" "$PUB" "$_want_relay" "$_want_host" <<'PY' || fail "$_case: git config differs from the golden"
-import json, sys
-golden_path, list_path, pub, relay, host = sys.argv[1:]
-golden = json.load(open(golden_path))
-subst = {"<KEYDIR>": "/t/home/.opc/git", "<PUBKEY>": pub, "<RELAY>": relay, "<HOST>": host}
-def fill(s):
-    for k, v in subst.items():
-        s = s.replace(k, v)
-    return s
-def split(key):
-    # git's key equality: section and variable ignore case, the subsection does not.
-    section, rest = key.split(".", 1)
-    sub, _, var = rest.rpartition(".")
-    return (section.lower(), sub, var.lower())
-got = []
-for line in open(list_path, encoding="utf-8").read().splitlines():
-    k, _, v = line.partition("=")
-    got.append((k, v))
-if not got or got[0] != ("include.path", "/t/global"):
-    sys.exit(f"first entry must include the existing global, got {got[:1]}")
-got = got[1:]
-want = [(fill(k), fill(v)) for k, v in golden["git_config"]]
-presence = {split(k) for k in golden.get("compare_presence_only", [])}
-if [split(k) for k, _ in got] != [split(k) for k, _ in want]:
-    sys.exit(f"key sequence differs:\n got  {[k for k, _ in got]}\n want {[k for k, _ in want]}")
-for (gk, gv), (wk, wv) in zip(got, want):
-    if split(wk) in presence:
-        if not gv:
-            sys.exit(f"{wk} is empty")
-        continue
-    if gv != wv:
-        sys.exit(f"{wk}: got {gv!r}, want {wv!r}")
-PY
+  python3 tests/fixtures/compare-agent-git-golden.py "$GOLDEN" "$T/$_case.list" /t/global \
+    "$PUB" "$_want_relay" "$_want_host" /t/home/.opc/git \
+    || fail "$_case: git config differs from the golden"
   pass "$_case: agent git config equals the golden (include first, 0700/0600, uid 10000)"
 }
 check_gitconfig tailnet "wss://relay.example.ts.net/" "https://relay.example.ts.net" "relay.example.ts.net"
@@ -224,6 +195,9 @@ set -u
 mode="$1"
 home="/t/gw-$mode"
 mkdir -p "$home" && chown 10000:10000 "$home"
+# What hermes-dashboard's stage2-hook leaves in the real frontdoor home: a usable api_server key.
+printf 'API_SERVER_KEY=%s\n' "frontdoor-units-api-server-key-0123456789" > "$home/.env"
+chown 10000:10000 "$home/.env" && chmod 600 "$home/.env"
 export HERMES_HOME="$home" OPC_GATEWAY_LOG="$home/sup.log"
 if [ "$mode" = creds ]; then
   export HERMES_DASHBOARD_BASIC_AUTH_USERNAME=opc
@@ -250,6 +224,8 @@ echo "goodpw=$(login gate-pw)"
 sleep 3
 echo "gateways=$(grep -l 'gateway.run' /proc/[0-9]*/cmdline 2>/dev/null | wc -l)"
 grep -q "Webapp unavailable" "$home"/logs/*.log 2>/dev/null && echo "unavailable=yes" || echo "unavailable=no"
+grep -q '"api_server"' "$home/gateway_state.json" 2>/dev/null && echo "api_server=yes" || echo "api_server=no"
+[ -s "$home/gateway_state.json" ] && echo "state=yes" || echo "state=no"
 SH
 r="$(timeout 240 docker run --rm --network none -v "$T:/t" --entrypoint sh "$IMG" /t/gw.sh creds)" || fail "gateway (creds) run failed"
 printf '%s\n' "$r" | grep -qx "root=302" && printf '%s\n' "$r" | grep -qx "sessions=401" \
@@ -257,6 +233,9 @@ printf '%s\n' "$r" | grep -qx "root=302" && printf '%s\n' "$r" | grep -qx "sessi
   && printf '%s\n' "$r" | grep -qx "gateways=1" \
   || fail "Webapp with credentials: $(printf '%s' "$r" | tr '\n' ' ')"
 pass "Webapp with credentials: / 302, /api/sessions 401, wrong password 401, right password 200, one gateway"
+printf '%s\n' "$r" | grep -qx "state=yes" && printf '%s\n' "$r" | grep -qx "api_server=no" \
+  || fail "chief gateway must not run api_server even with a usable API_SERVER_KEY in its home .env: $(printf '%s' "$r" | tr '\n' ' ')"
+pass "no api_server platform despite a usable API_SERVER_KEY in the home .env (managed scope pins it off)"
 r="$(timeout 240 docker run --rm --network none -v "$T:/t" --entrypoint sh "$IMG" /t/gw.sh nocreds)" || fail "gateway (nocreds) run failed"
 printf '%s\n' "$r" | grep -qx "root=000" && printf '%s\n' "$r" | grep -qx "unavailable=yes" \
   && printf '%s\n' "$r" | grep -qx "gateways=1" \

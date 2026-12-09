@@ -12,7 +12,14 @@
 security: {allow_lazy_installs: false}
 agent: {disabled_toolsets: [kanban]}
 kanban: {dispatch_in_gateway: false, review_dispatch: false, auto_decompose: false}
-platforms: {buzz: {enabled: false}}
+# api_server is frontdoor only (the `hermes` gateway serves the experts
+# through its api_server): the chief runs no api_server (spec §2). Its home's
+# .env carries an API_SERVER_KEY anyway: hermes-dashboard runs the hermes image
+# on this home, and upstream's docker/stage2-hook.sh generates that key into
+# every home it boots on. A usable key alone enables the listener unless the
+# config pins `enabled: false` (gateway/config_env.py _enable_from_env), so it
+# is pinned here and no .env can turn it on.
+platforms: {buzz: {enabled: false}, api_server: {enabled: false}}
 
 # Frontdoor only: the chief's resident gateway serves the Webapp (the phone
 # backup channel, spec §3). 0.0.0.0 inside the container is what docker port
@@ -33,4 +40,3 @@ platforms: {buzz: {enabled: false}}
 # purpose: the agent shares the gateway's uid and could forge sessions with it;
 # the price is a fresh sign-in after every gateway restart.
 webapp: {enabled: true, host: 0.0.0.0, port: 9120, public_url: "${HERMES_WEBAPP_PUBLIC_URL}"}
-dashboard: {basic_auth: {username: "${HERMES_DASHBOARD_BASIC_AUTH_USERNAME}", password_hash: "${HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH}"}}
