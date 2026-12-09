@@ -63,6 +63,14 @@ uid 10000 讀不到 `/keys/agent.nsec`)。
 `/proc/1/cmdline` 判斷要不要跳過 profile reconcile, 判錯就是兩個容器搶
 `logs/gateways/<profile>/lock` 的 s6-log restart storm。
 
+**dashboard 必須等 frontdoor 先 seed 它的 `config.yaml`。** upstream stage2 hook 會把
+`cli-config.yaml.example` 複製進沒有 `config.yaml` 的 home; 乾淨安裝時 frontdoor 還在首次
+mise install, dashboard 先到就把模板寫進 frontdoor home, frontdoor 於是跳過自己的 seed ——
+參謀長沒有 memory provider、模型是模板的 `anthropic/claude-opus-4.6`, 每個 Buzz turn 都
+`Internal error`。`hermes-entrypoint.sh` 的 dashboard 分支因此在 dispatch 前等待
+(`OPC_DASHBOARD_HOME_WAIT_S`, 預設 900s, 逾時 exit 交給 restart policy, 絕不自己 seed)。
+`tests/hermes-model-startup.py` 釘住。已中招的 home: 把 `config.yaml` 移開後重啟 frontdoor。
+
 ## Multiplex provider 與 profile reconcile
 
 - **hermes multiplex 的 provider key 隔離是 per-variable-name, 不是 per-profile
