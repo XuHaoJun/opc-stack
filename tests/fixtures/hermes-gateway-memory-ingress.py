@@ -32,9 +32,12 @@ for candidate in (Path.cwd() / 'patches/hermes',
                   Path('/opt/data/plugins')):
     if candidate.is_dir():
         sys.path.insert(0, str(candidate))
-from memory_tencentdb.ingress import project
+from memory_tencentdb.ingress import parse_trusted_writers, project
 
 OWNER = 'a' * 64
+# The allowlist the provider builds from MEMORY_TRUSTED_WRITERS=<hex>: channel-
+# qualified (`buzz:<hex>`). Built by the production parser, not spelled here.
+TRUSTED = parse_trusted_writers(OWNER)
 META = {'buzz': {'memoryEvents': [{
     'eventId': 'evt-native-ingress', 'authorPubkey': OWNER,
     'channelId': 'channel-native-ingress', 'threadId': None,
@@ -85,7 +88,7 @@ async def regression(home):
     class ConversationBoundary:
         def run_conversation(self, user_message, *, memory_ingress=None, **kwargs):
             messages.append(user_message)
-            captures.append(project(memory_ingress or [], {OWNER}).capture)
+            captures.append(project(memory_ingress or [], TRUSTED).capture)
             return {'final_response': 'ACK', 'completed': True, 'messages': []}
 
     conversation = ConversationBoundary()
@@ -220,12 +223,12 @@ async def regression(home):
         # Exception unwinding must clear the context and admission-id guard.
         try:
             with cli_turn_scope('exception', {'memory_ingress': [META]}):
-                assert project(cli_turn('exception')['memory_ingress'], {OWNER}).capture == 'native capture one'
-                assert project(cli_turn('other').get('memory_ingress', []), {OWNER}).capture is None
+                assert project(cli_turn('exception')['memory_ingress'], TRUSTED).capture == 'native capture one'
+                assert project(cli_turn('other').get('memory_ingress', []), TRUSTED).capture is None
                 raise RuntimeError('synthetic execution failure')
         except RuntimeError:
             pass
-        assert project(cli_turn('exception').get('memory_ingress', []), {OWNER}).capture is None
+        assert project(cli_turn('exception').get('memory_ingress', []), TRUSTED).capture is None
         return {'E2E_INGRESS_N': 1, 'E2E_META_OK': 1, 'E2E_USER_OK': 1}
     finally:
         authority._schedule = schedule

@@ -34,7 +34,7 @@ GATE_AGENT="agt-memscope-gate"
 TMPDIR="$(mktemp -d)"
 # Safety net: check 8/11 stop/restart the core. Whatever happens below, the
 # core must be back and temp files gone when the gate exits.
-trap 'rm -rf "$TMPDIR"; docker compose exec -T frontdoor rm -f /tmp/memscope-driver.py /tmp/opc-memory-ingress-redaction.py /tmp/opc-gateway-memory-ingress.py >/dev/null 2>&1 || true; docker compose start tencentdb-core >/dev/null 2>&1 || true' EXIT
+trap 'rm -rf "$TMPDIR"; docker compose exec -T frontdoor rm -f /tmp/memscope-driver.py /tmp/opc-memory-ingress-redaction.py /tmp/opc-gateway-memory-ingress.py /tmp/opc-webapp-client.py >/dev/null 2>&1 || true; docker compose start tencentdb-core >/dev/null 2>&1 || true' EXIT
 
 # Resolve the trusted writer exactly the way compose does:
 # MEMORY_TRUSTED_WRITERS:-BUZZ_ACP_AGENT_OWNER (docker-compose.yml, frontdoor).
@@ -206,7 +206,9 @@ def cmd_env_report(a):
     p = MemoryTencentdbProvider()
     owner = (OWNER or "").strip().lower()
     out(MODE=p._capture_mode, WRITERS_N=len(p._trusted_writers),
-        OWNER_IN_ALLOWLIST=(owner in p._trusted_writers),
+        # Writers are channel-qualified (`buzz:<hex>`) since the multi-channel
+        # memoryEvents namespace; a bare hex in the env is normalised to that key.
+        OWNER_IN_ALLOWLIST=(("buzz:" + owner) in p._trusted_writers),
         AGENT=AGENT, TEAM=TEAM, USER=USER,
         TTL=str(TTL or "default"))
     p.shutdown()
@@ -529,10 +531,13 @@ def cmd_acp_reply(a):
             return WriteTextFileResponse()
 
     async def go():
+        # Attach-only, as the deployed wrapper (/usr/local/libexec/hermes) runs every ACP client:
+        # the probe must never start a gateway of its own beside the supervisor's.
         proc = await asyncio.create_subprocess_exec(
             "/opt/hermes-src/.venv/bin/hermes", "acp",
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL)
+            stderr=asyncio.subprocess.DEVNULL,
+            env={**os.environ, "OPC_HERMES_GATEWAY_ATTACH_ONLY": "1"})
         try:
             cli = ClientSideConnection(GateClient(), proc.stdin, proc.stdout)
             init = await asyncio.wait_for(
@@ -633,6 +638,8 @@ docker compose cp tests/fixtures/hermes-memory-ingress-redaction.py \
 docker compose cp tests/fixtures/hermes-gateway-memory-ingress.py \
   frontdoor:/tmp/opc-gateway-memory-ingress.py >/dev/null \
   || { echo "FAIL  native ingress fixture copy into frontdoor failed"; exit 1; }
+docker compose cp tests/fixtures/webapp-client.py frontdoor:/tmp/opc-webapp-client.py >/dev/null \
+  || { echo "FAIL  Webapp client fixture copy into frontdoor failed"; exit 1; }
 
 # run_driver <agent> <user> <cmd> <json> [snapshot-ttl-seconds]
 # A transport crash degrades to a marker, never to `set -e`: every check then
@@ -1040,6 +1047,60 @@ if [ "$HEALTH11" = "1" ] \
   pass "gateway healthy without yaml, config re-seeded"
 else
   fail "gateway healthy without yaml, config re-seeded"
+fi
+
+echo "── 12 Webapp channel (basic sign-in) ──"
+# Spec §7: a turn the owner types into the Webapp under the basic (dashboard password) sign-in is
+# stamped by the gateway as channel=webapp, principal=owner, and MEMORY_TRUSTED_WRITERS carries
+# webapp:owner, so it lands in L0 like a trusted Buzz event. A turn the server fires itself in the
+# SAME session (/loop's wakeup, the cron-class path) never passes prompt.submit, carries no stamp
+# and must not be captured. Both observed through the live agent's L0 (agt-hermes-front-door: the
+# Webapp turn runs in the deployed gateway), with the same reads as the checks above. The canaries
+# are obviously synthetic and single-use per run.
+if [ -z "${HERMES_DASHBOARD_USERNAME:-}" ] || [ -z "${HERMES_DASHBOARD_PASSWORD:-}" ]; then
+  skip "Webapp basic-login turn captured to L0 (no Webapp credentials in .env: the Webapp is off)"
+  skip "server-fired /loop turn in the same session not captured (no Webapp credentials)"
+else
+  WEBAPP_USER="$HERMES_DASHBOARD_USERNAME"; WEBAPP_PASSWORD="$HERMES_DASHBOARD_PASSWORD"
+  export WEBAPP_USER WEBAPP_PASSWORD
+  webapp() { # <cmd> <json> — tests/fixtures/webapp-client.py in frontdoor; credentials by env only
+    docker compose exec -T -u 10000 -e HOME=/opt/data -e HERMES_HOME=/opt/data -e WEBAPP_USER -e WEBAPP_PASSWORD \
+      -e MEMORY_TENCENTDB_USER_ID="$GATE_USER" \
+      frontdoor /opt/hermes-src/.venv/bin/python3 /tmp/opc-webapp-client.py "$1" "$2" 2>/dev/null \
+      || printf 'CLIENT_TRANSPORT_FAIL=1\n'
+  }
+  C12W="memscope webapp canary saffron kestrel $RUN. Reply with exactly the single word OK and nothing else."
+  C12L="memscope loop canary basalt plover $RUN"
+  W12="$(webapp turn "$(python3 -c 'import json,sys; print(json.dumps({"auth":"basic","text":sys.argv[1],"timeout":300,
+    "slash":"loop 30s %s. Reply with exactly LOOP_COMPLETE on its own line. --times 1 --later" % sys.argv[2]}))' "$C12W" "$C12L")")"
+  S12="$(kv "$W12" SESSION_ID)"
+  echo "      $(printf '%s' "$W12" | grep -E '^(ME_PROVIDER|WS_STATUS|SESSION_ID|SUBMIT_ERROR|COMPLETE|REPLY_LEN|SLASH_ERROR|SLASH_TYPE)=' | tr '\n' ' ')"
+  L12W="$(webapp l0 "$(python3 -c 'import json,sys; print(json.dumps({"session":sys.argv[1] or "none","canary":sys.argv[2],"expect":"present","wait":90}))' "$S12" "$C12W")")"
+  if [ "$(kv "$W12" ME_PROVIDER)" = basic ] && [ "$(kv "$W12" COMPLETE)" = 1 ] \
+    && [ "$(kv "$L12W" L0_HAS_CANARY)" = 1 ]; then
+    pass "Webapp basic-login turn captured to L0 (session $S12, recall hit=$(kv "$L12W" SEARCH_HIT))"
+  else
+    fail "Webapp basic-login turn captured to L0 (turn: $(printf '%s' "$W12" | tr '\n' ' '); L0: $(printf '%s' "$L12W" | tr '\n' ' '))"
+  fi
+  # The /loop wakeup is fired by the gateway's watcher about 30 s after slash.exec (--later): wait
+  # until its user row AND the reply after it are in state.db, so absence below means "not captured",
+  # not "not yet run".
+  LOOP_RAN=0
+  for _i in $(seq 1 40); do
+    M12="$(webapp msgs "$(python3 -c 'import json,sys; print(json.dumps({"session":sys.argv[1] or "none","like":sys.argv[2]}))' "$S12" "$C12L")")"
+    if [ -n "$(kv "$M12" MSG_MATCH_USER)" ] && [ "$(kv "$M12" MSG_MATCH_USER)" -ge 1 ] \
+      && [ "$(kv "$M12" MSG_LAST_ROLE)" = assistant ]; then
+      LOOP_RAN=1; break
+    fi
+    sleep 5
+  done
+  L12L="$(webapp l0 "$(python3 -c 'import json,sys; print(json.dumps({"session":sys.argv[1] or "none","canary":sys.argv[2],"expect":"absent","wait":30}))' "$S12" "$C12L")")"
+  if [ -z "$(kv "$W12" SLASH_ERROR)" ] && [ "$LOOP_RAN" = 1 ] && [ "$(kv "$L12L" L0_OK)" = 1 ] \
+    && [ "$(kv "$L12L" L0_COUNT)" -ge 1 ] && [ "$(kv "$L12L" L0_HAS_CANARY)" = 0 ] && [ "$(kv "$L12L" SEARCH_HIT)" = 0 ]; then
+    pass "server-fired /loop turn in the same session ran and is not captured (session L0 rows: $(kv "$L12L" L0_COUNT))"
+  else
+    fail "server-fired /loop turn in the same session ran and is not captured (slash: '$(kv "$W12" SLASH_ERROR)', ran=$LOOP_RAN, $(printf '%s' "$M12" | tr '\n' ' '), L0: $(printf '%s' "$L12L" | tr '\n' ' '))"
+  fi
 fi
 
 echo "── after (stack healthy) ──"
