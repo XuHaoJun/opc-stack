@@ -290,6 +290,8 @@ if [ ! -f "$HH/config.yaml" ]; then
     # it. A `cat >` straight into config.yaml exists, empty, before its content
     # lands; the dashboard caught that window on a clean install, read schema
     # 0, "migrated" it to a bare _config_version file and erased this seed.
+    # A seed interrupted by a crash leaves its temp file behind; nothing reads it, clear it.
+    rm -f "$HH"/.config.yaml.opc-seed.*
     _opc_seed="$HH/.config.yaml.opc-seed.$$"
     cat > "$_opc_seed" <<YAML
 _config_version: ${OPC_CONFIG_VERSION}

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 
 import hermes_yaml
 from agent.secret_scope import get_secret, load_env_file, reset_secret_scope, set_secret_scope
@@ -78,7 +79,6 @@ with tempfile.TemporaryDirectory(prefix='opc-startup-regression-') as directory:
                  OPENAI_API_KEY='fixture-stack-key', OPENAI_BASE_URL='https://new.invalid/v1',
                  OPC_DASHBOARD_HOME_WAIT_S='60'),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    import time
     time.sleep(3)
     assert waiter.poll() is None and not (late / '.dispatch-reached').exists()
     owner_seed = '_config_version: 57\nmemory:\n  provider: memory_tencentdb\n'
