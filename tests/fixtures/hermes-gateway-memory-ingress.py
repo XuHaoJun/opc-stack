@@ -23,8 +23,9 @@ from gateway.session_authority import initialize_session_authority
 from gateway.session_cli_turn import cli_turn, cli_turn_scope
 from gateway.session_controls import AuthorityConnection
 from gateway.run_turn_runner import TurnRunner
+from gateway.turn_context import TurnContext
 from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError
-from hermes_state_runtime import list_session_admissions
+from persistence.sqlite.authority._admission_store import list_session_admissions
 
 # Host checkout and deployed frontdoor both expose the same plugin package.
 for candidate in (Path.cwd() / 'patches/hermes',
@@ -88,7 +89,7 @@ async def regression(home):
             return {'final_response': 'ACK', 'completed': True, 'messages': []}
 
     conversation = ConversationBoundary()
-    runner = SimpleNamespace(_session_db=store._db, session_store=store, _draining=False,
+    runner = SimpleNamespace(_session_db=store.persistence, session_store=store, _draining=False,
                              adapters={}, _adapter_for_source=lambda source: None,
                              _cached_agent_for=lambda route: None,
                              _evict_cached_agent=lambda route: None,
@@ -98,11 +99,9 @@ async def regression(home):
     async def answer(event):
         from gateway.session_results import execution_result
         scopes.append((str(event.message_id), cli_turn(event.message_id)))
-        ctx = SimpleNamespace(session_key=authority.sessions[sid].route, session_id=sid, message=event.text,
-                              inbound_message_id=event.message_id, source=event.source,
-                              title_user_message=None, persist_user_display_kind=None,
-                              persist_user_display_metadata=None, moa_config=None,
-                              mute_notification_reply=False, reply_expected=True)
+        # The real per-turn context (defaults for every field this turn does not set).
+        ctx = TurnContext(session_key=authority.sessions[sid].route, session_id=sid, message=event.text,
+                          inbound_message_id=event.message_id, source=event.source, reply_expected=True)
         # Bypass unrelated route/model construction, not the production invocation.
         turn = object.__new__(TurnRunner)
         turn._runner, turn._ctx, turn._approval_owner = runner, ctx, None
@@ -125,7 +124,7 @@ async def regression(home):
     schedule = authority._schedule
 
     def rows():
-        return list_session_admissions(authority.db, session_id=sid, pending_only=False)
+        return list_session_admissions(authority.persistence._bound_store().holder(), session_id=sid, pending_only=False)
 
     async def prompt(meta=META):
         response = await asyncio.wait_for(agent.prompt(blocks(meta), sid), 10)

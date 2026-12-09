@@ -1,4 +1,5 @@
 diff --git a/acp_adapter/content.py b/acp_adapter/content.py
+index 17d07ed3..be3de64d 100644
 --- a/acp_adapter/content.py
 +++ b/acp_adapter/content.py
 @@ -280,3 +280,8 @@ def _content_blocks_to_openai_user_content(prompt: list[PromptBlock]) -> str | l
@@ -11,6 +12,7 @@ diff --git a/acp_adapter/content.py b/acp_adapter/content.py
 +    """Carry per-block ACP provenance without reconstructing boundaries from text."""
 +    return [dict(meta) for block in prompt if (meta := getattr(block, "field_meta", None))]
 diff --git a/acp_adapter/gateway_media.py b/acp_adapter/gateway_media.py
+index 86060aa1..d74466ff 100644
 --- a/acp_adapter/gateway_media.py
 +++ b/acp_adapter/gateway_media.py
 @@ -98,7 +98,7 @@ async def stage_user_content(content, home=None):
@@ -33,9 +35,10 @@ diff --git a/acp_adapter/gateway_media.py b/acp_adapter/gateway_media.py
 +        digest.update(b'memory_ingress' + metadata.encode())
      return session_id, digest.hexdigest()
 diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
+index a1fdfb71..73faa2ad 100644
 --- a/acp_adapter/gateway_server.py
 +++ b/acp_adapter/gateway_server.py
-@@ -658,7 +658,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+@@ -669,7 +669,7 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
          if prepared is None:
              return PromptResponse(stop_reason='cancelled')
          retry_key, input_id, staged = prepared
@@ -44,7 +47,7 @@ diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
          answered, text = await self._run_slash(held_id, session_id, text) if not attachments else (False, text)
          if answered:
              return PromptResponse(stop_reason='end_turn')
-@@ -667,6 +667,8 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+@@ -678,6 +678,8 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
          submit = {'text': text}
          if attachments:
              submit['attachments'] = attachments
@@ -53,7 +56,7 @@ diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
          self._submitting.add(session_id)
          try:
              # Inside the try: a failed reconnect is as ambiguous for a retained identity as a lost ack.
-@@ -767,12 +769,13 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+@@ -778,12 +780,13 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
          return True, None
  
      async def _prepare_submit(self, session_id, prompt):
@@ -70,7 +73,7 @@ diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
          # Only this session's very next prompt may be the editor's retry of an un-acked submit; any
          # prompt (slash work included) retires the retained identity, so a later repeat is new work.
          retained = self._unacked.pop(session_id, None)
-@@ -784,7 +787,8 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
+@@ -795,7 +798,8 @@ class GatewayACPAgent(GatewayReplyMixin, acp.Agent):
          # submit itself, and the prompt then ends without being sent.
          self._submitting.add(session_id)
          try:
@@ -81,9 +84,10 @@ diff --git a/acp_adapter/gateway_server.py b/acp_adapter/gateway_server.py
              self._submitting.discard(session_id)
          if session_id in self._pending_cancels:
 diff --git a/agent/conversation_loop.py b/agent/conversation_loop.py
+index 4c2ec479..20a23529 100644
 --- a/agent/conversation_loop.py
 +++ b/agent/conversation_loop.py
-@@ -1653,6 +1653,7 @@ def _run_conversation_turn(
+@@ -1673,6 +1673,7 @@ def _run_conversation_turn(
      moa_config: Optional[dict[str, Any]] = None,
      title_user_message: Optional[str] = None,
      prelude: Optional[Prelude] = None,
@@ -91,7 +95,7 @@ diff --git a/agent/conversation_loop.py b/agent/conversation_loop.py
  ) -> dict[str, Any]:
      """Run a complete conversation with tool calling until completion; returns the result dict.
  
-@@ -1669,6 +1670,9 @@ def _run_conversation_turn(
+@@ -1689,6 +1690,9 @@ def _run_conversation_turn(
              user_message, persist_user_message
          )
  
@@ -101,7 +105,7 @@ diff --git a/agent/conversation_loop.py b/agent/conversation_loop.py
      # The gateway caches agents across turns; compression state is per-turn, or a stale
      # in-place boundary would make a later uncompressed result look compacted.
      agent._last_compaction_in_place = agent._last_compression_attempt_recorded = False
-@@ -1815,6 +1819,7 @@ def run_conversation(
+@@ -1836,6 +1840,7 @@ def run_conversation(
      turn_author: Optional[dict[str, Any]] = None,
      title_user_message: Optional[str] = None,
      prelude: Optional[Prelude] = None,
@@ -109,7 +113,7 @@ diff --git a/agent/conversation_loop.py b/agent/conversation_loop.py
  ) -> dict[str, Any]:
      """Run one turn (see ``_run_conversation_turn``) and export the current-turn boundary.
  
-@@ -1850,8 +1855,10 @@ def run_conversation(
+@@ -1874,8 +1879,10 @@ def run_conversation(
                  turn_author=turn_author,
                  title_user_message=title_user_message,
                  prelude=prelude,
@@ -118,12 +122,13 @@ diff --git a/agent/conversation_loop.py b/agent/conversation_loop.py
          finally:
 +            agent._memory_ingress_blocks = None
              end_voice_turn_route(agent)
-     settle_held_final(agent, result)
-     result = export_current_turn_boundary(agent, result, user_message)
+             # Every turn exit (early returns included): a machine session stops warming; a chat a
+             # person types into keeps its budget of keep-alives while idle (prompt_cache_lifecycle).
 diff --git a/agent/memory_manager.py b/agent/memory_manager.py
+index f0a68b4e..b2fcd13e 100644
 --- a/agent/memory_manager.py
 +++ b/agent/memory_manager.py
-@@ -443,12 +443,13 @@ class MemoryManager:
+@@ -487,12 +487,13 @@ class MemoryManager:
  
      def sync_all(self, user_content: str, assistant_content: str, *, session_id: str = "",
                   messages: Optional[list[dict[str, Any]]] = None,
@@ -139,7 +144,7 @@ diff --git a/agent/memory_manager.py b/agent/memory_manager.py
  
          Everything forwarded is provider egress: turn strings AND the ``messages`` transcript slice
          (tool outputs included) go through ``_redact_for_provider`` so secrets are never archived
-@@ -458,9 +459,31 @@ class MemoryManager:
+@@ -504,9 +505,31 @@ class MemoryManager:
          clean_user_content = self._strip_skill_scaffolding(user_content) if providers else None
          if not clean_user_content or not self._owner_allows("sync_turn"):
              return
@@ -175,9 +180,10 @@ diff --git a/agent/memory_manager.py b/agent/memory_manager.py
          def _sync(provider: MemoryProvider) -> None:
              kwargs: dict[str, Any] = {"session_id": session_id}
 diff --git a/agent/turn_facade.py b/agent/turn_facade.py
+index bbe054cd..fbaa77b7 100644
 --- a/agent/turn_facade.py
 +++ b/agent/turn_facade.py
-@@ -27,6 +27,7 @@ class TurnFacadeMixin:
+@@ -46,6 +46,7 @@ class TurnFacadeMixin:
          persist_user_display_metadata: Optional[dict[str, Any]]=None,
          persist_user_platform_id: Optional[str]=None, moa_config: Optional[dict[str, Any]]=None,
          turn_author: Optional[dict[str, Any]] = None,
@@ -185,7 +191,7 @@ diff --git a/agent/turn_facade.py b/agent/turn_facade.py
          relay_metadata: Optional[dict[str, Any]] = None,
          title_user_message: Optional[str]=None,
          prelude: Optional[Generator]=None,
-@@ -153,6 +154,7 @@ class TurnFacadeMixin:
+@@ -182,6 +183,7 @@ class TurnFacadeMixin:
                          persist_user_display_metadata=persist_user_display_metadata,
                          persist_user_platform_id=persist_user_platform_id, moa_config=moa_config,
                          turn_author=turn_author,
@@ -194,9 +200,10 @@ diff --git a/agent/turn_facade.py b/agent/turn_facade.py
                          prelude=prelude,
                      )
 diff --git a/gateway/run_turn_runner.py b/gateway/run_turn_runner.py
+index b4f8e643..8237e718 100644
 --- a/gateway/run_turn_runner.py
 +++ b/gateway/run_turn_runner.py
-@@ -992,6 +992,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
+@@ -1159,6 +1159,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                  kwargs["turn_author"] = (api.get('turn_author') if api is not None else
                      admission_author.get() or {"id": ctx.source.user_id or None, "name": ctx.source.user_name or None,
                                                 "is_bot": bool(getattr(ctx.source, "is_bot", False))})
@@ -205,26 +212,27 @@ diff --git a/gateway/run_turn_runner.py b/gateway/run_turn_runner.py
 +                kwargs["memory_ingress"] = cli_turn(ctx.inbound_message_id).get("memory_ingress")
              if ctx.title_user_message is not None:
                  kwargs["title_user_message"] = ctx.title_user_message
-             if persist_user_message_override is not None:
+             if observed_group_context:
 diff --git a/gateway/session_authority.py b/gateway/session_authority.py
+index a294edaf..424b9f5a 100644
 --- a/gateway/session_authority.py
 +++ b/gateway/session_authority.py
-@@ -716,7 +716,8 @@ class SessionAuthority:
-         self._require_admission_open(queue_only=queue_only)
+@@ -960,7 +960,7 @@ class SessionAuthority:
          if (request.intent != 'queue' or not {'text'} <= set(request.payload) <= {
-                 'text', 'attachments', 'finite', 'unattended', 'surface', 'voice_context', 'interrupted',
--                'voice_turn', 'display_kind', 'title_preview', 'turn_author', 'api_text', 'model_override', 'clarify_batch'}
-+                'voice_turn', 'display_kind', 'title_preview', 'turn_author', 'api_text', 'model_override', 'clarify_batch',
-+                'memory_ingress'}
+                 'text', 'attachments', 'finite', 'unattended', 'hermes_launched', 'surface', 'voice_context', 'interrupted',
+                 'voice_turn', 'display_kind', 'title_preview', 'turn_author', 'api_text', 'model_override', 'clarify_batch',
+-                'client'}
++                'client', 'memory_ingress'}
                  or not isinstance(request.payload['text'], str)):
-             raise RuntimeStoreError('invalid_params')
+             raise AuthorityRefusal('invalid_params')
          from gateway.session_ingress_media import admit_attachments
 diff --git a/gateway/session_cli_turn.py b/gateway/session_cli_turn.py
+index e403579e..39990e57 100644
 --- a/gateway/session_cli_turn.py
 +++ b/gateway/session_cli_turn.py
 @@ -12,7 +12,7 @@ from contextvars import ContextVar
  
- from hermes_state_runtime import RuntimeStoreError
+ from persistence.core.errors import AuthorityRefusal
  
 -_SUBMIT_FIELDS = ('turn_author', 'api_text', 'model_override', 'clarify_batch')
 +_SUBMIT_FIELDS = ('turn_author', 'api_text', 'model_override', 'clarify_batch', 'memory_ingress')
@@ -238,38 +246,40 @@ diff --git a/gateway/session_cli_turn.py b/gateway/session_cli_turn.py
 +    ingress = params.get('memory_ingress')
 +    if ingress is not None:
 +        if not isinstance(ingress, list) or any(not isinstance(meta, dict) for meta in ingress):
-+            raise RuntimeStoreError('invalid_params')
++            raise AuthorityRefusal('invalid_params')
 +        # Snapshot the admitted payload; a caller cannot mutate queued provenance later.
 +        import json
 +        try:
 +            committed['memory_ingress'] = json.loads(json.dumps(ingress, allow_nan=False))
 +        except (TypeError, ValueError, OverflowError) as exc:
-+            raise RuntimeStoreError('invalid_params') from exc
++            raise AuthorityRefusal('invalid_params') from exc
      return {'cli_turn_v1': committed} if committed else {}
  
  
 diff --git a/gateway/session_controls.py b/gateway/session_controls.py
+index 7a53ee26..b3660047 100644
 --- a/gateway/session_controls.py
 +++ b/gateway/session_controls.py
-@@ -816,9 +816,13 @@ class AuthorityConnection:
-             raise RuntimeStoreError('permission_denied')
+@@ -979,9 +979,13 @@ class AuthorityConnection:
+             raise AuthorityRefusal('permission_denied', **SUBSCRIPTION_REQUIRED)
          forbidden = set(params) - {'session_id', 'text', 'submission_id', 'input_id', 'queued', 'attachments', 'finite', 'unattended',
-                                    'surface', 'voice_context', 'interrupted', 'voice_turn', 'display_kind', 'title_preview',
+                                    'hermes_launched', 'surface', 'voice_context', 'interrupted', 'voice_turn', 'display_kind', 'title_preview',
 -                                   'turn_author', 'api_text', 'model_override', 'clarify_batch'}
 +                                   'turn_author', 'api_text', 'model_override', 'clarify_batch', 'memory_ingress'}
          if forbidden:
-             raise RuntimeStoreError('invalid_params')
+             raise AuthorityRefusal('invalid_params')
 +        if params.get('memory_ingress') is not None and not self.native_owner:
 +            # Only the verified same-user native transport may carry Buzz provenance.
 +            # A public bearer/WebSocket caller cannot assert trusted event authorship.
-+            raise RuntimeStoreError('permission_denied')
++            raise AuthorityRefusal('permission_denied')
          request_id = params.get('submission_id') or params.get('input_id')
          if not isinstance(request_id, str) or not request_id:
-             raise RuntimeStoreError('invalid_params')
+             raise AuthorityRefusal('invalid_params')
 diff --git a/run_agent.py b/run_agent.py
+index 4a46e8ff..70c7ecc6 100644
 --- a/run_agent.py
 +++ b/run_agent.py
-@@ -898,6 +898,9 @@ class AIAgent(
+@@ -942,6 +942,9 @@ class AIAgent(
          is almost certainly a retry of the same intent, and a prefetch keyed on the interrupted turn would
          fire against stale context. See #15218.
          """
@@ -279,7 +289,7 @@ diff --git a/run_agent.py b/run_agent.py
          if interrupted or not (self._memory_manager and final_response and original_user_message):
              return
          # Flatten multimodal parts to text (newline-joined for memory).
-@@ -911,6 +914,8 @@ class AIAgent(
+@@ -955,6 +958,8 @@ class AIAgent(
              turn_author = getattr(self, "_turn_author", None)
              if turn_author is not None:
                  sync_kwargs["turn_author"] = turn_author
@@ -289,9 +299,10 @@ diff --git a/run_agent.py b/run_agent.py
              # Sibling of the build_turn_context() prefetch gate: don't key recall on zero-signal prompts.
              if not is_trivial_prompt(user_text):
 diff --git a/tui_gateway/contracts/canonical_sessions.py b/tui_gateway/contracts/canonical_sessions.py
+index 487a667c..ab963b20 100644
 --- a/tui_gateway/contracts/canonical_sessions.py
 +++ b/tui_gateway/contracts/canonical_sessions.py
-@@ -232,6 +232,8 @@ class CanonicalSubmitParams(CanonicalSessionParams):
+@@ -279,6 +279,8 @@ class CanonicalSubmitParams(CanonicalSessionParams):
      # The submitter answers the clarify tool's whole batch in one ``clarify`` server request (main's
      # batch panel); without it the turn's viewers get one ``clarify.request`` card per question.
      clarify_batch: bool = False
