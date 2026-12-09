@@ -1,0 +1,15 @@
+# OPC managed scope for the hermes image -> /etc/hermes/config.yaml (root, 0444).
+#
+# Hermes (hermes_cli/managed_scope.py) deep-merges this file ON TOP of every
+# home's config.yaml on every load: per-leaf for mappings, while a list value
+# REPLACES the user's list (verified against v1.0.0: a user
+# `agent.disabled_toolsets: [foo]` resolves to `[kanban]`). save_config strips
+# these leaves from user writes, so the dashboard and migrations cannot persist
+# a value that would lose here. Sibling keys stay user-controlled.
+#
+# Only policy that must hold goes here (invariant 2: Paperclip is the only work
+# plane). Model/provider/memory stay in the entrypoint seed: they follow .env.
+security: {allow_lazy_installs: false}
+agent: {disabled_toolsets: [kanban]}
+kanban: {dispatch_in_gateway: false, review_dispatch: false, auto_decompose: false}
+platforms: {buzz: {enabled: false}}

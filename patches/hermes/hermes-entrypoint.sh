@@ -1,8 +1,11 @@
 #!/bin/sh
-# Hermes entrypoint: seed the /nix volume, seed an OPC config (kanban toolset
-# + dispatcher OFF — Paperclip is the canonical work plane; model = OpenCode
-# Go custom OpenAI-compatible endpoint), then hand off to the upstream s6
-# entrypoint dispatcher.
+# Hermes entrypoint: seed the /nix volume, seed an OPC config (memory =
+# tencentdb; model = OpenCode Go custom OpenAI-compatible endpoint), then hand
+# off to the upstream s6 entrypoint dispatcher. Kanban toolset + dispatcher OFF
+# (Paperclip is the canonical work plane), lazy installs OFF and the buzz
+# platform OFF are NOT seeded here: they are managed scope, baked into the
+# image as /etc/hermes/config.yaml (patches/hermes/managed-config.yaml), which
+# hermes overlays on every home's config on every load.
 set -eu
 
 # ── config schema version ────────────────────────────────────────────────
@@ -23,7 +26,7 @@ set -eu
 # file rejoins the ladder at the rung it was actually written for. Bumping it
 # would assert that an old file is current and skip every migration it still
 # needs. Do not touch it.
-OPC_CONFIG_VERSION=52
+OPC_CONFIG_VERSION=57
 OPC_CONFIG_VERSION_LEGACY=34
 
 # Role comes from the container's command, not a flag, for the same reason
@@ -35,6 +38,12 @@ OPC_CONFIG_VERSION_LEGACY=34
 # yet, so /proc/1/cmdline carries no main-wrapper.sh token to peel — read the
 # same fact from "$@" instead (compose's `command:`, or the image CMD), and
 # mirror upstream's peeling so a wrapped argv resolves identically.
+#
+# Last compared against upstream v1.0.0 container_boot._strip_container_argv_prefix.
+# v1.0.0 added a final _strip_python_launcher step (drops a `python [opts] -m
+# hermes_cli.main` / `.../hermes_cli/main.py` CMD prefix). Not mirrored: no OPC
+# compose `command:` nor the image CMD names a python launcher, so for every
+# argv this stack passes the two resolve identically.
 #
 # This reads ONLY "$@" (the container's command), not the container's actual
 # name or role — so `docker compose run hermes-dashboard sh` (argv `sh`, not
@@ -188,15 +197,6 @@ if ! opc_is_dashboard_container "$@" && [ ! -f "$HH/config.yaml" ]; then
     mkdir -p "$HH"
     cat > "$HH/config.yaml" <<YAML
 _config_version: ${OPC_CONFIG_VERSION}
-security:
-  allow_lazy_installs: false
-agent:
-  disabled_toolsets:
-    - kanban
-kanban:
-  dispatch_in_gateway: false
-  review_dispatch: false
-  auto_decompose: false
 memory:
   provider: memory_tencentdb
 model:
@@ -205,7 +205,7 @@ model:
   base_url: $(opc_yaml_quote "${OPENAI_BASE_URL:-https://opencode.ai/zen/go/v1}")
   default: $(opc_yaml_quote "${OPENAI_MODEL:-deepseek-v4.1-flash}")
 YAML
-    echo "[hermes] seeded $HH/config.yaml (kanban disabled; memory=tencentdb; model=${OPENAI_MODEL:-deepseek-v4.1-flash})"
+    echo "[hermes] seeded $HH/config.yaml (memory=tencentdb; model=${OPENAI_MODEL:-deepseek-v4.1-flash})"
 fi
 
 # Follow .env on the model lines we seeded (see opc-model-seed.sh: a field is
@@ -474,15 +474,6 @@ opc_seed_expert_profile() { # <profile-name> <api-key-value>
     if [ ! -f "$_ph/config.yaml" ]; then
         cat > "$_ph/config.yaml" <<YAML
 _config_version: ${OPC_CONFIG_VERSION}
-security:
-  allow_lazy_installs: false
-agent:
-  disabled_toolsets:
-    - kanban
-kanban:
-  dispatch_in_gateway: false
-  review_dispatch: false
-  auto_decompose: false
 memory:
   provider: memory_tencentdb
 model:

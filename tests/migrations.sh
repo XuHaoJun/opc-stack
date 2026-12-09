@@ -173,10 +173,18 @@ gate_hermes() {
     done
     return 1
   }
-  if wait_for_config_grep hermes kanban; then
-    pass "hermes kanban still in disabled_toolsets (Paperclip stays the only work plane)"
+  # Since v1.0.0 kanban-off is managed scope (/etc/hermes/config.yaml, baked
+  # from patches/hermes/managed-config.yaml), not a seeded line: save_config
+  # strips managed leaves from the home's file, so grep the EFFECTIVE config.
+  if dexec -u 10000 hermes /opt/hermes/.venv/bin/python -c '
+from hermes_cli.config import load_config
+c = load_config()
+assert "kanban" in (c.get("agent", {}).get("disabled_toolsets") or []), c.get("agent")
+assert c.get("kanban", {}).get("dispatch_in_gateway") is False, c.get("kanban")
+' >/dev/null; then
+    pass "hermes effective config disables kanban (Paperclip stays the only work plane)"
   else
-    fail "hermes config.yaml no longer disables the kanban toolset — invariant 2 broken"
+    fail "hermes effective config no longer disables the kanban toolset — invariant 2 broken (check /etc/hermes/config.yaml)"
   fi
   if wait_for_config_grep frontdoor system_prompt; then
     pass "frontdoor system_prompt present"

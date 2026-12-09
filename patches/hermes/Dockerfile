@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.19
-# OPC Hermes v0.23.0: upstream PM/runtime/products with OPC persistent tools and identities.
+# OPC Hermes v1.0.0: upstream PM/runtime/products with OPC persistent tools and identities.
 ARG NIX_SEED_IMAGE=opc/nix-seed:local
 ARG BUZZ_IMAGE=opc/frontdoor:local
 FROM ${NIX_SEED_IMAGE} AS nix-seed
@@ -85,7 +85,7 @@ RUN apt-get -o Acquire::Retries=3 update && \
     libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2 && \
     rm -rf /var/lib/apt/lists/*
 
-# Bot Screen (opt-in): PACKAGES["apt"] from tools/bot_desktop/runtime.py plus apt
+# Bot Screen (opt-in): PACKAGES["apt"] from bots/desktop/runtime.py plus apt
 # `chromium` for the restricted-userns sandbox fallback. PM already stages
 # pinned full Chromium for both variants; no separate Playwright install.
 # Nothing starts
@@ -133,14 +133,17 @@ db.close()"
 # We use `curl` instead of `ADD` for ALL three tarballs: `ADD` evaluates its
 # URL at parse time (no ARG / TARGETARCH substitution) and — critically for
 # CI reliability — cannot retry, so a single GitHub-release CDN blip fails
-# the whole 15-45 min build. curl -fsSL --retry 3 self-heals those blips,
-# and every tarball is still checksum-verified below before extraction.
+# the whole 15-45 min build. curl's retries self-heal those blips, and every
+# tarball is still checksum-verified below before extraction.
 ARG TARGETARCH
 ARG S6_OVERLAY_VERSION=3.2.3.0
 ARG S6_OVERLAY_NOARCH_SHA256=b720f9d9340efc8bb07528b9743813c836e4b02f8693d90241f047998b4c53cf
 ARG S6_OVERLAY_X86_64_SHA256=a93f02882c6ed46b21e7adb5c0add86154f01236c93cd82c7d682722e8840563
 ARG S6_OVERLAY_AARCH64_SHA256=0952056ff913482163cc30e35b2e944b507ba1025d78f5becbb89367bf344581
 ARG S6_OVERLAY_SYMLINKS_SHA256=a60dc5235de3ecbcf874b9c1f18d73263ab99b289b9329aa950e8729c4789f0e
+# --retry alone skips the 618 (jwt:expired) GitHub's release CDN answers with a stale redirect;
+# each retry re-requests the github.com URL, which mints a fresh one. The timeouts turn a stalled
+# connection into a retry rather than a hang. The sha256 check still gates what lands.
 RUN set -eu; \
     case "${TARGETARCH:-amd64}" in \
         amd64) s6_arch="x86_64"; s6_arch_sha="${S6_OVERLAY_X86_64_SHA256}" ;; \
@@ -148,12 +151,10 @@ RUN set -eu; \
         *) echo "Unsupported TARGETARCH=${TARGETARCH} for s6-overlay" >&2; exit 1 ;; \
     esac; \
     base="https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}"; \
-    curl -fsSL --retry 3 -o /tmp/s6-overlay-noarch.tar.xz \
-        "${base}/s6-overlay-noarch.tar.xz"; \
-    curl -fsSL --retry 3 -o /tmp/s6-overlay-symlinks-noarch.tar.xz \
-        "${base}/s6-overlay-symlinks-noarch.tar.xz"; \
-    curl -fsSL --retry 3 -o /tmp/s6-overlay-arch.tar.xz \
-        "${base}/s6-overlay-${s6_arch}.tar.xz"; \
+    fetch() { curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 15 --max-time 300 -o "$1" "$2"; }; \
+    fetch /tmp/s6-overlay-noarch.tar.xz "${base}/s6-overlay-noarch.tar.xz"; \
+    fetch /tmp/s6-overlay-symlinks-noarch.tar.xz "${base}/s6-overlay-symlinks-noarch.tar.xz"; \
+    fetch /tmp/s6-overlay-arch.tar.xz "${base}/s6-overlay-${s6_arch}.tar.xz"; \
     { \
         printf '%s  %s\n' "${S6_OVERLAY_NOARCH_SHA256}" /tmp/s6-overlay-noarch.tar.xz; \
         printf '%s  %s\n' "${s6_arch_sha}" /tmp/s6-overlay-arch.tar.xz; \
@@ -177,8 +178,11 @@ RUN set -eu; \
 # updated.
 COPY --chmod=0755 docker/tini-shim.sh /usr/bin/tini
 
-# Non-root user for runtime; UID can be overridden via HERMES_UID at runtime
-RUN useradd -u 10000 -m -d /opt/data hermes
+# Non-root user for runtime; UID can be overridden via HERMES_UID at runtime.
+# stage2-hook.sh reads the build UID from /etc/hermes/build-uid: a restarted
+# container keeps its remapped /etc/passwd, which no longer shows it.
+RUN useradd -u 10000 -m -d /opt/data hermes && \
+    mkdir -p /etc/hermes && id -u hermes > /etc/hermes/build-uid
 
 
 WORKDIR /opt/hermes
@@ -201,7 +205,7 @@ WORKDIR /opt/hermes
 # which fetched whatever revision the npm-resolved playwright wanted,
 # unverified, and recorded no fact. The resolved browser binary path is
 # baked to /etc/hermes/chromium-executable-path: the layout differs per arch
-# (chrome-linux64/chrome on amd64, chromium-linux-arm64/chromium on arm64),
+# (chrome-linux64/chrome on amd64, chrome-linux-arm64/chrome on arm64),
 # so it is resolved at build time and never hunted at boot. Hermes reads it
 # itself (hermes_cli/browser_runtime.py); stage2-hook.sh only checks it names
 # a runnable binary.
@@ -266,12 +270,13 @@ FROM runtime_base AS python_deps
 # Health export is enabled. Collector and observability-backend dependencies
 # remain external and are not part of the Hermes production image.
 #
-# The Matrix gateway's deps ([matrix] extra) are baked in because
-# python-olm (transitive via mautrix[encryption]) builds from source on
-# Python/image combinations without usable wheels.  The Docker image is
-# Linux-only, so keeping the native libolm/build-toolchain packages here
-# avoids the cross-platform failures that kept [matrix] out of [all]
-# while still making Matrix work in the published container. Fixes #30399.
+# The Matrix gateway's deps are baked in: the [matrix] extra for the plain
+# adapter, plus [matrix-e2ee] because python-olm (transitive via
+# mautrix[encryption]) builds from source on Python/image combinations without
+# usable wheels.  The Docker image is Linux-only, so keeping the native
+# libolm/build-toolchain packages here avoids the cross-platform failures that
+# kept [matrix] out of [all] while still making encrypted Matrix rooms work in
+# the published container. Fixes #30399.
 #
 # Google Chat's [google-chat] extra (google-cloud-pubsub + Chat API clients)
 # is baked so hosted/immutable images can enable the adapter without writing
@@ -284,15 +289,17 @@ FROM runtime_base AS python_deps
 # baked here (aiohttp, so no API server). stage2's dependency refresh
 # restores this baseline into volumes that already lost it.
 #
-# Source binding is created after the source copy below.
-COPY pyproject.toml uv.lock ./
+# Source binding is created after the source copy below. setup.py is copied here too: the
+# recorded selection's stamp hashes the packaging files, and must match the full tree copied below.
+COPY pyproject.toml setup.py uv.lock ./
 RUN touch ./README.md
 # Seed the runtime's UV cache from the prepared environment, as upstream does.
 RUN python3 -m pm.build_env --source /opt/hermes --python /usr/local/bin/python3 \
     --out /opt/hermes/.venv --no-install-project --sealed --record-selection \
     --cache /opt/hermes/uv-cache \
     --extra all --extra messaging --extra otlp --extra anthropic --extra bedrock \
-    --extra azure-identity --extra matrix --extra google-chat --extra fal --extra documents
+    --extra azure-identity --extra matrix --extra matrix-e2ee --extra google-chat \
+    --extra fal --extra documents
 
 # Icons render on the runtime environment: Pillow and resvg-py are core
 # dependencies. A stage of its own so the frontend stage keeps building its
@@ -304,20 +311,25 @@ RUN /opt/hermes/.venv/bin/python -I scripts/generate_icons.py --source /opt/herm
 
 # Frontend dependencies never enter the runtime layers.
 FROM runtime_base AS frontend_build
-COPY package.json package-lock.json ./
+# pnpm installs the workspaces; nothing in the runtime image runs it, so only
+# the build stages (this one and webapp_build) stage it.
+RUN python3 -c 'from pathlib import Path; from pm import ensure, installed_package; ensure("pnpm", explicit=True); Path("/usr/local/bin/pnpm").symlink_to(installed_package("pnpm").binary)' && \
+    pnpm --version
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
 COPY web/package.json web/
 COPY ui-tui/package.json ui-tui/
 COPY ui-tui/packages/hermes-ink/ ui-tui/packages/hermes-ink/
 COPY apps/shared/ apps/shared/
-COPY scripts/build/node-deps.mjs scripts/build/electron-runtime.mjs scripts/build/
-ENV npm_config_install_links=false
-RUN node scripts/build/node-deps.mjs --source /opt/hermes --workspace ui-tui --workspace web
+COPY scripts/build/node-deps*.mjs scripts/build/electron-runtime.mjs scripts/build/pnpm-lock.mjs scripts/build/
+# Root node_modules/typescript is a link into pnpm's virtual store, which never
+# reaches the runtime image: stage a dereferenced copy for it.
+RUN node scripts/build/node-deps.mjs --source /opt/hermes --workspace ui-tui --workspace web && \
+    mkdir -p /opt/products && \
+    cp -RL node_modules/typescript /opt/products/typescript
 
 COPY pyproject.toml uv.lock ./
 COPY web/ web/
 COPY ui-tui/ ui-tui/
-COPY --from=buzz-cli /tmp/hermes-native-tui.patch /tmp/hermes-native-tui.patch
-RUN patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/hermes-native-tui.patch
 COPY scripts/build/*.mjs scripts/build/
 COPY scripts/generate-icons.mjs scripts/generate_icons.py scripts/
 COPY assets/ assets/
@@ -328,14 +340,15 @@ RUN node scripts/build/tui.mjs --source /opt/hermes --out /opt/products/tui && \
 # The Webapp (the browser-hosted Desktop) builds through its source recipe,
 # which installs Desktop's dependencies in a private workspace. A stage of its
 # own so Desktop changes leave the TUI and dashboard layers cached (upstream
-# v0.23.0).
+# v1.0.0).
 FROM runtime_base AS webapp_build
-COPY package.json package-lock.json .npmrc ./
+RUN python3 -c 'from pathlib import Path; from pm import ensure, installed_package; ensure("pnpm", explicit=True); Path("/usr/local/bin/pnpm").symlink_to(installed_package("pnpm").binary)' && \
+    pnpm --version
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
 COPY apps/desktop/package.json apps/desktop/
 COPY apps/desktop/scripts/build-webapp.mjs apps/desktop/scripts/
 COPY apps/shared/package.json apps/shared/
 COPY scripts/build/*.mjs scripts/build/
-ENV npm_config_install_links=false
 # Dependencies first, keyed only by the manifests and the recipe, so a source
 # change reuses this layer and the build below reuses its install.
 RUN node apps/desktop/scripts/build-webapp.mjs --deps-only
@@ -344,7 +357,7 @@ RUN node apps/desktop/scripts/build-webapp.mjs
 
 FROM python_deps AS runtime
 # Standalone TypeScript linting is a runtime feature; Vite/esbuild are not.
-COPY --from=frontend_build /opt/hermes/node_modules/typescript /opt/hermes/node_modules/typescript
+COPY --from=frontend_build /opt/products/typescript /opt/hermes/node_modules/typescript
 RUN mkdir -p /opt/hermes/node_modules/.bin && \
     ln -s ../typescript/bin/tsc /opt/hermes/node_modules/.bin/tsc
 
@@ -387,10 +400,12 @@ RUN mkdir -p /tmp/hermes-runtime && chmod 0700 /tmp/hermes-runtime
 # write so the build steps below don't need chmod u+w dances.
 COPY --link --chmod=a+rX,go-w --exclude=opc . .
 # One copy of each overlay, already used by the matching frontdoor build.
-COPY --from=buzz-cli /tmp/hermes-acp-memory-ingress.patch /tmp/hermes-native-shared-home.patch /tmp/hermes-native-tui.patch /tmp/
+# Same order as tests/hermes-patches.sh (name order). The guards patch is inert
+# unless OPC_HERMES_DASHBOARD_OBSERVER / OPC_HERMES_GATEWAY_ATTACH_ONLY are set
+# in a container's environment (compose), never in this image's ENV.
+COPY --from=buzz-cli /tmp/hermes-acp-memory-ingress.patch /tmp/hermes-opc-gateway-guards.patch /tmp/
 RUN patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/hermes-acp-memory-ingress.patch && \
-    patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/hermes-native-shared-home.patch && \
-    patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/hermes-native-tui.patch
+    patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/hermes-opc-gateway-guards.patch
 
 # The shared assembler binds the prepared environment and frontend products.
 RUN /opt/hermes/.venv/bin/python -m docker.build_agent
@@ -416,14 +431,14 @@ RUN mkdir -p /opt/hermes/bin && \
 # run as the default hermes user (UID 10000).
 
 # ---------- Image provenance + install stamp ----------
-ARG HERMES_GIT_SHA=2bd378ed1b8d6bf2192cb26e0a55ff3091e6bd19
+ARG HERMES_GIT_SHA=2e0157dd930767521e3f9ed1a7f61a7b59a0576d
 RUN python3 scripts/write_install_stamp.py --output /opt/hermes/install-stamp.json \
-    --commit "${HERMES_GIT_SHA}" --base-version 0.23.0 --display-version 0.23.0 \
+    --commit "${HERMES_GIT_SHA}" --base-version 1.0.0 --display-version 1.0.0 \
     --distance 0 --source opc --distribution docker --update-mechanism external \
     --runtime-dir tools
 # The stamp is code-scoped; the immutable-image marker is outside both the
 # install tree and mutable home. Neither can be clobbered by a home mount.
-RUN python3 -c 'import json; from pathlib import Path; path = Path("/opt/hermes/install-stamp.json"); stamp = json.loads(path.read_text()); stamp["pmRuntime"] = "/opt/hermes/pm-runtime"; path.write_text(json.dumps(stamp) + "\n"); marker = Path("/etc/hermes/image-provenance.json"); marker.parent.mkdir(parents=True, exist_ok=True); marker.write_text(json.dumps({"schema":1,"deployment_kind":"image","manager":"docker","image":"opc/hermes","version":"0.23.0","revision":stamp["commit"]}) + "\n"); marker.chmod(0o444)'
+RUN python3 -c 'import json; from pathlib import Path; path = Path("/opt/hermes/install-stamp.json"); stamp = json.loads(path.read_text()); stamp["pmRuntime"] = "/opt/hermes/pm-runtime"; path.write_text(json.dumps(stamp) + "\n"); marker = Path("/etc/hermes/image-provenance.json"); marker.parent.mkdir(parents=True, exist_ok=True); marker.write_text(json.dumps({"schema":1,"deployment_kind":"image","manager":"docker","image":"opc/hermes","version":"1.0.0","revision":stamp["commit"]}) + "\n"); marker.chmod(0o444)'
 
 # ---------- s6-overlay service wiring ----------
 # Static services declared at build time: main-hermes + dashboard.
@@ -450,28 +465,26 @@ COPY --chmod=0755 docker/cont-init.d/02-reconcile-profiles /etc/cont-init.d/02-r
 
 # ---------- Runtime ----------
 ENV HERMES_WEB_DIST=/opt/hermes/hermes_cli/web_dist
-# Point the TUI launcher at the prebuilt bundle baked at build time (Layer 8:
-# `ui-tui && npm run build`). This makes _make_tui_argv take the prebuilt-bundle
-# fast path (`node --expose-gc /opt/hermes/ui-tui/dist/entry.js`) and skip the
-# _tui_need_npm_install / runtime `npm install` branch entirely — exactly the
-# nix/packaged-release path the launcher was designed for.
+# Point the TUI launcher at the prebuilt bundle baked at build time (the
+# frontend_build stage's scripts/build/tui.mjs product). This makes
+# _make_tui_argv take the prebuilt-bundle fast path
+# (`node --expose-gc /opt/hermes/ui-tui/dist/entry.js`) and skip source
+# dependency preparation (scripts/build/node-deps.mjs, a pnpm install)
+# entirely — exactly the nix/packaged-release path the launcher was designed for.
 #
-# Why this is required (not just an optimization): the root package-lock.json
-# describes the WHOLE monorepo workspace set (root + web + ui-tui + apps/*),
-# but the image only installs root/web/ui-tui (apps/* — the desktop app — is
-# never `npm install`ed here). So the actualized node_modules permanently
-# disagrees with the canonical lock, _tui_need_npm_install() returns True on
-# every launch, and the runtime `npm install` it triggers (a) can never
-# converge against the partial monorepo and (b) races itself across concurrent
-# embedded-chat (/api/pty) connections → ENOTEMPTY → the chat tab dies with a
-# 502 / "[session ended]". Pointing at the prebuilt bundle sidesteps the whole
-# check. (A separate launcher hardening is tracked independently.)
+# Why this is required (not just an optimization): the runtime image carries
+# no workspace node_modules (frontend dependencies stay in frontend_build; only
+# a TypeScript copy ships) and no pnpm. So the launcher's install check fails on
+# every launch, and the install it triggers (a) can never converge here and
+# (b) races itself across concurrent embedded-chat (/api/pty) connections →
+# ENOTEMPTY → the chat tab dies with a 502 / "[session ended]". Pointing at the
+# prebuilt bundle sidesteps the whole check. (A separate launcher hardening is
+# tracked independently.)
 ENV HERMES_TUI_DIR=/opt/hermes/ui-tui
 ENV HERMES_HOME=/opt/data
 ENV HERMES_WRITE_SAFE_ROOT=/opt/data
 # Preserve OPC's sealed-runtime policy on existing editable volume configs too.
 ENV HERMES_DISABLE_LAZY_INSTALLS=1
-ENV OPC_HERMES_SHARED_NATIVE=1
 
 # Xfce, dbus and the display-allocation lock need one; containers have no logind
 # to create /run/user/<uid>. The default fallback ($HOME/.cache) is the /opt/data
@@ -493,7 +506,7 @@ ENV XDG_RUNTIME_DIR=/tmp/hermes-runtime
 COPY --chmod=0755 docker/hermes-exec-shim.sh /opt/hermes/bin/hermes
 COPY --chmod=0755 docker/entrypoint-dispatch.sh /opt/hermes/docker/entrypoint-dispatch.sh
 # Login shells re-read /etc/profile, which resets PATH; this re-adds the
-# hermes bin dirs above (upstream v0.23.0). OPC's own profile.d script below
+# hermes bin dirs above (upstream v1.0.0). OPC's own profile.d script below
 # appends the nix/mise entries on top.
 COPY --chmod=0644 docker/profile-hermes-path.sh /etc/profile.d/hermes.sh
 
@@ -513,13 +526,25 @@ ENV PATH="/opt/hermes/bin:/opt/hermes/.venv/bin:/opt/data/.local/bin:${PATH}"
 # image these are shared, non-secret package metadata, read by UID 10000.
 # uv's environment locks are build-only and may be world-writable. Remove
 # them after all builds; never relax permissions on mutable PM/home state.
+# uv also creates its cache locks 0666 (the root .lock and one <entry>.lock
+# per wheel/sdist entry), and the seed copy into $HERMES_HOME/cache/uv keeps
+# modes. Drop the world bit instead of deleting by name: "*.lock" also matches
+# files inside unpacked wheels (setuptools/_vendor/.lock).
 RUN mkdir -p /opt/data && chmod 0644 /opt/hermes/tools/facts.json && \
-    rm -f /opt/hermes/.venv/.lock /opt/hermes/pm-runtime/.lock
+    rm -f /opt/hermes/.venv/.lock /opt/hermes/pm-runtime/.lock && \
+    find /opt/hermes/uv-cache ! -type l -perm -0002 -exec chmod o-w {} +
 # Build helpers use system Python above; TUI gateway children need the sealed runtime.
 ENV HERMES_PYTHON=/opt/hermes/.venv/bin/python
 VOLUME [ "/opt/data" ]
 
 # ---------- OPC stack overlay: nix tool persistence + kanban-off seed ----------
+# Managed scope (hermes_cli/managed_scope.py): /etc/hermes/config.yaml is
+# deep-merged ON TOP of every home's config.yaml on every load (lists replace,
+# not merge), and save_config strips its leaves from user writes. That makes
+# kanban-off / lazy-installs-off / buzz-platform-off enforced policy instead of
+# a seed a migration or dashboard edit can lose. Root-owned 0444: the runtime
+# UID cannot edit it. Applies to every profile this image serves.
+COPY --chmod=0444 opc/managed-config.yaml /etc/hermes/config.yaml
 COPY opc/nix-seed.sh /usr/local/bin/opc-nix-seed.sh
 COPY opc/opc-model-seed.sh /usr/local/bin/opc-model-seed.sh
 COPY opc/opc-mise-seed.sh /usr/local/bin/opc-mise-seed.sh

@@ -303,32 +303,19 @@ hermes)
   else
     finding "overlay patch missing: $pf"
   fi
-  pf="patches/buzz/patches/hermes-native-shared-home.patch"
+  # Gateway guards (observer dashboard + attach-only ACP): applied with --fuzz=0
+  # by both the frontdoor and the hermes image builds, after the sidecar patch.
+  # opc_guards.py is created by the patch, so only the edited files are archived.
+  pf="patches/buzz/patches/hermes-opc-gateway-guards.patch"
   if [ -f "$pf" ]; then
     pf_abs="$PWD/$pf"
     tmp="$(mktemp -d)"
-    if git -C "$UP" archive "$TAG" gateway/run_runtime.py \
-      hermes_cli/gateway_runtime.py hermes_cli/gateway_client.py \
-      tui_gateway/owner_forward.py gateway/session_a2a.py 2>/dev/null | tar -x -C "$tmp" \
+    if git -C "$UP" archive "$TAG" hermes_cli/gateway_runtime.py \
+      hermes_cli/web_server.py hermes_cli/web_server_session_relay.py 2>/dev/null | tar -x -C "$tmp" \
       && (cd "$tmp" && patch -p1 --fuzz=0 --dry-run --force < "$pf_abs" >/dev/null 2>&1); then
-      note "shared-home native transport patch applies cleanly at $TAG"
+      note "gateway guards patch applies cleanly at $TAG"
     else
-      finding "shared-home native transport patch does NOT apply at $TAG — native dashboard attachment would break"
-    fi
-    rm -rf "$tmp"
-  else
-    finding "overlay patch missing: $pf"
-  fi
-  pf="patches/buzz/patches/hermes-native-tui.patch"
-  if [ -f "$pf" ]; then
-    pf_abs="$PWD/$pf"
-    tmp="$(mktemp -d)"
-    if git -C "$UP" archive "$TAG" ui-tui/scripts/gateway_bootstrap.py \
-      ui-tui/src/localGatewayBootstrap.ts ui-tui/src/gatewayClient.ts 2>/dev/null | tar -x -C "$tmp" \
-      && (cd "$tmp" && patch -p1 --fuzz=0 --dry-run --force < "$pf_abs" >/dev/null 2>&1); then
-      note "native TUI transport patch applies cleanly at $TAG"
-    else
-      finding "native TUI transport patch does NOT apply at $TAG — dashboard Chat would not attach"
+      finding "gateway guards patch does NOT apply at $TAG — dashboard observer/attach-only would break"
     fi
     rm -rf "$tmp"
   else

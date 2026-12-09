@@ -159,7 +159,7 @@ done
 # The ACP sidecar patch (patches/buzz/patches/hermes-acp-memory-ingress.patch) is
 # applied to a hermes checkout whose tag scripts/upgrade.sh realigns to this one, so
 # the preflight dry-runs it here. Every path it archives has to exist at the tag.
-mkdir -p "$h/acp_adapter" "$h/agent" "$h/gateway" "$h/tui_gateway/contracts" "$h/ui-tui/src" "$h/ui-tui/scripts"
+mkdir -p "$h/acp_adapter" "$h/agent" "$h/gateway" "$h/tui_gateway/contracts"
 cat > "$h/acp_adapter/content.py" <<'EOF'
 def blocks_to_text(text_parts):
     return "\n".join(text_parts)
@@ -169,10 +169,8 @@ printf 'class GatewayACPAgent: pass\n' > "$h/acp_adapter/gateway_server.py"
 for _i in $(seq 1 6000); do printf '# native gateway source padding\n' >> "$h/acp_adapter/gateway_server.py"; done
 for f in acp_adapter/gateway_media.py agent/conversation_loop.py agent/memory_manager.py \
   agent/turn_facade.py run_agent.py gateway/session_cli_turn.py gateway/session_controls.py \
-  gateway/session_authority.py gateway/run_turn_runner.py gateway/run_runtime.py \
-  hermes_cli/gateway_runtime.py hermes_cli/gateway_client.py tui_gateway/contracts/canonical_sessions.py \
-  tui_gateway/owner_forward.py gateway/session_a2a.py ui-tui/scripts/gateway_bootstrap.py \
-  ui-tui/src/localGatewayBootstrap.ts ui-tui/src/gatewayClient.ts; do
+  gateway/session_authority.py gateway/run_turn_runner.py tui_gateway/contracts/canonical_sessions.py \
+  hermes_cli/web_server.py hermes_cli/web_server_session_relay.py; do
     printf 'x\n' > "$h/$f"
 done
 mkdir -p "$fx/patches/buzz/patches"
@@ -184,19 +182,16 @@ cat > "$fx/patches/buzz/patches/hermes-acp-memory-ingress.patch" <<'EOF'
 +    # memory ingress: carry _meta alongside the joined text
      return "\n".join(text_parts)
 EOF
-cat > "$fx/patches/buzz/patches/hermes-native-shared-home.patch" <<'EOF'
---- a/gateway/run_runtime.py
-+++ b/gateway/run_runtime.py
-@@ -1 +1,2 @@
- x
-+shared native transport
-EOF
-cat > "$fx/patches/buzz/patches/hermes-native-tui.patch" <<'EOF'
---- a/ui-tui/src/gatewayClient.ts
-+++ b/ui-tui/src/gatewayClient.ts
-@@ -1 +1,2 @@
- x
-+native socket dispatcher
+# The gateway guards patch is dry-run the same way; its own anchor lives in
+# gateway_runtime.py so the context-moved case below can break it alone.
+printf 'def ensure_gateway_runtime(profile_home):\n    import time\n' > "$h/hermes_cli/gateway_runtime.py"
+cat > "$fx/patches/buzz/patches/hermes-opc-gateway-guards.patch" <<'EOF'
+--- a/hermes_cli/gateway_runtime.py
++++ b/hermes_cli/gateway_runtime.py
+@@ -1,2 +1,3 @@
+ def ensure_gateway_runtime(profile_home):
++    from hermes_cli import opc_guards
+     import time
 EOF
 git_tag "$h" v2026.1.1
 printf 'OPC_CONFIG_VERSION=40\n' > "$fx/patches/hermes/hermes-entrypoint.sh"
@@ -237,6 +232,18 @@ git -C "$h" checkout -q v2026.1.1
 run hermes v2026.4.4
 expect_rc 1 "hermes sidecar patch context moved"
 expect_out "ACP sidecar patch does NOT apply" "hermes sidecar patch context moved"
+expect_out "gateway guards patch applies cleanly" "hermes sidecar patch context moved"
+
+# The guards patch is the same class of trouble, and lands on both image builds.
+git -C "$h" checkout -q master 2>/dev/null || git -C "$h" checkout -q main
+git -C "$h" checkout -q v2026.1.1 -- acp_adapter/content.py
+sed -i 's/def ensure_gateway_runtime(profile_home):/def ensure_gateway_runtime(home):/' "$h/hermes_cli/gateway_runtime.py"
+git_tag "$h" v2026.5.5
+git -C "$h" checkout -q v2026.1.1
+run hermes v2026.5.5
+expect_rc 1 "hermes guards patch context moved"
+expect_out "gateway guards patch does NOT apply at v2026.5.5" "hermes guards patch context moved"
+expect_out "ACP sidecar patch applies cleanly" "hermes guards patch context moved"
 
 # ── paperclip: each build overlay must apply independently ──────────────
 p="$fx/upstream/paperclip"
