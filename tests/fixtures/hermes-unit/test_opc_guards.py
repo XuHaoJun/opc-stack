@@ -87,10 +87,28 @@ try:
     assert found.state == 'draining' and time.monotonic() - started < 3, found
     assert len(calls) >= 2, calls
 
-    # Any settled non-pending verdict ends the wait at once.
+    # Cold boot under a supervisor: no lock yet reads `absent`, which is waited out too.
+    calls.clear()
+    verdicts[:] = [rt.GatewayDiscovery('absent'), rt.GatewayDiscovery('absent'),
+                   rt.GatewayDiscovery('ready', endpoint=ENDPOINT)]
+    found = opc_guards.attach_wait('/opt/data', 10.0)
+    assert found.state == 'ready' and rt.attachable(found), found
+    assert len(calls) == 3, calls
+
+    # A gateway that never shows up: `absent` until the deadline, then that verdict.
     calls.clear()
     verdicts[:] = [rt.GatewayDiscovery('absent')]
-    assert opc_guards.attach_wait('/opt/data', 10.0).state == 'absent' and len(calls) == 1
+    started = time.monotonic()
+    found = opc_guards.attach_wait('/opt/data', 1.0)
+    elapsed = time.monotonic() - started
+    assert found.state == 'absent' and 0.9 <= elapsed < 3, (found, elapsed)
+    assert len(calls) >= 2, calls
+
+    # A final verdict (`inaccessible`, ...) ends the wait at once.
+    for final in ('inaccessible', 'incompatible'):
+        calls.clear()
+        verdicts[:] = [rt.GatewayDiscovery(final, reason_code='x')]
+        assert opc_guards.attach_wait('/opt/data', 10.0).state == final and len(calls) == 1, (final, calls)
 finally:
     rt.discover_gateway_endpoint = real_discover
     rt._observe_replacing_stale, rt._upgrade_sessions_only = real_replace, real_upgrade

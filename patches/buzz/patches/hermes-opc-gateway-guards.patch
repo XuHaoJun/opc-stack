@@ -14,19 +14,20 @@ index 5610712b..df3b7b50 100644
          RuntimeStartError, discover_existing_gateway_service, remaining,
 diff --git a/hermes_cli/opc_guards.py b/hermes_cli/opc_guards.py
 new file mode 100644
-index 00000000..995c07b3
+index 00000000..d3b00f4a
 --- /dev/null
 +++ b/hermes_cli/opc_guards.py
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,67 @@
 +"""OPC deployment guards: one supervised gateway per home, everything else only attaches or observes.
 +
 +In OPC the Chief-of-Staff gateway is started and kept alive by an external supervisor. Two other
 +processes share its home and must never become a second owner of it:
 +
 +- the per-conversation ``hermes acp`` client (``OPC_HERMES_GATEWAY_ATTACH_ONLY=1``): every
-+  ``ensure_gateway_runtime`` call only discovers the supervised gateway. A gateway that is coming up
-+  or going away (``starting``/``draining``: a turn right after a container restart) is waited out,
-+  never raced with a spawn, never replaced (no stale-owner or sessions-only upgrade).
++  ``ensure_gateway_runtime`` call only discovers the supervised gateway. A gateway that is not there
++  yet, coming up or going away (``absent``/``starting``/``draining``: a turn right after a container
++  restart, before the supervisor's gateway has even taken its lock) is waited out, never raced with a
++  spawn, never replaced (no stale-owner or sessions-only upgrade).
 +- the observer dashboard (``OPC_HERMES_DASHBOARD_OBSERVER=1``): no embedded chat (``/chat``,
 +  ``/api/pty``, ``/api/ws``) and no session relay, so it neither hosts sessions nor starts a gateway.
 +
@@ -47,8 +48,10 @@ index 00000000..995c07b3
 +OBSERVER_ENV = "OPC_HERMES_DASHBOARD_OBSERVER"
 +ATTACH_ONLY_ENV = "OPC_HERMES_GATEWAY_ATTACH_ONLY"
 +
-+#: Owner states that settle by themselves: a cold boot, or a restart/idle drain in progress.
-+_PENDING = frozenset({"starting", "draining"})
++#: Owner states that settle by themselves under an external supervisor: not started yet (cold boot,
++#: before the lock exists), starting, or a restart/idle drain in progress. ``inaccessible`` and every
++#: other verdict is final.
++_PENDING = frozenset({"absent", "starting", "draining"})
 +_POLL_S = 0.5
 +_PROBE_S = 2.0
 +
@@ -64,8 +67,9 @@ index 00000000..995c07b3
 +
 +
 +def attach_wait(profile_home: str | Path, timeout: float | None = None) -> GatewayDiscovery:
-+    """Discover the gateway for *profile_home* until it is attachable, settles in a non-pending state,
-+    or *timeout* (default ``DEFAULT_ENSURE_TIMEOUT``) runs out; the last verdict is returned as is.
++    """Discover the gateway for *profile_home* until it is attachable, settles in a state other than
++    ``absent``/``starting``/``draining``, or *timeout* (default ``DEFAULT_ENSURE_TIMEOUT``) runs out;
++    the last verdict is returned as is.
 +
 +    Discovery only: nothing is spawned, stopped or replaced, whatever the verdict."""
 +    from hermes_cli import gateway_runtime as rt
