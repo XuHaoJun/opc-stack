@@ -1241,9 +1241,10 @@ and messages; they do not isolate CPU, RAM, disk, or broker failures.
 objects in `devenv-demo`, then removes the S3 bucket, IAM user, and policy.
 It is operator-only and remains manual — no GC, no idle expiry.
 
-For the single existing deployment, RabbitMQ and S3 need no migration script;
-rebuild Paperclip so it carries the new provider/client, then start both
-backends:
+When RabbitMQ and S3 were first added, the existing deployment needed no
+migration script; it rebuilt Paperclip so it carried the new provider/client,
+then started both backends (the later move to Silo does need steps — see the
+next section):
 
 ```bash
 scripts/prepare.sh
@@ -1294,6 +1295,9 @@ done
 docker save -o "$BK/images-old.tar" minio/minio:latest minio/mc:latest rustfs/rustfs:1.0.0-rc.3
 docker pull "$SILO" && docker pull "$MC" && docker save -o "$BK/images-new.tar" "$SILO" "$MC"
 git log -n1 --format=%H -S'image: minio/minio:latest' -- docker-compose.yml > "$BK/silo-commit"
+# keep the current Paperclip image: its Dockerfile pins minio/mc by digest, which
+# can no longer be pulled, so the old image cannot be rebuilt — only re-tagged
+docker tag "${IMAGE_PREFIX:-opc}/paperclip:local" "${IMAGE_PREFIX:-opc}/paperclip:rollback-pre-silo"
 
 # logical copy of Buzz media + key/size/etag manifest + anonymous policy
 mkdir -p "$BK/buzz-media"
@@ -1352,27 +1356,34 @@ if its tar exists. Keep `$BK`.
 enough: Silo may rewrite `.minio.sys`, and the old binary is not guaranteed to
 read it, so restore the `buzz-miniodata` tar as well. Media uploaded after the
 cutover is lost. This restores only `buzz-miniodata`; `restore-volumes.sh buzz`
-would also roll back the relay database and keys.
+would also roll back the relay database and keys. Only `buzz-minio` mounts that
+volume, so the relay stays up (stopping `buzz` alone would strand `frontdoor`,
+which lives in its netns). Paperclip is **not** rebuilt: the old Dockerfile's
+digest-pinned `minio/mc` is unpullable, so the image saved in step 2 is
+re-tagged instead — and `scripts/prepare.sh` is not needed, since nothing is
+built.
 
 ```bash
-docker compose stop buzz buzz-minio buzz-minio-init devenv-s3
+docker compose stop buzz-minio buzz-minio-init devenv-s3
 docker run --rm -v "${P}_buzz-miniodata":/data -v "$PWD/$BK/volumes":/bk:ro alpine:3 \
   sh -c 'find /data -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + && tar xzf /bk/buzz-miniodata.tar.gz -C /data'
 docker load -i "$BK/images-old.tar"
-docker tag minio/mc:latest minio/mc:RELEASE.2025-08-13T08-35-41Z   # the old Dockerfile's FROM
+docker tag "${IMAGE_PREFIX:-opc}/paperclip:rollback-pre-silo" "${IMAGE_PREFIX:-opc}/paperclip:local"
 git checkout "$(cat "$BK/silo-commit")^" -- docker-compose.yml patches/paperclip/Dockerfile
 # if step 5 already ran, recreate the old devenv volume from its tar:
 docker volume inspect "${P}_devenv-s3-data" >/dev/null 2>&1 || {
-  docker volume create "${P}_devenv-s3-data" >/dev/null
+  docker volume create --label com.docker.compose.project="$P" \
+    --label com.docker.compose.volume=devenv-s3-data "${P}_devenv-s3-data" >/dev/null
   docker run --rm -v "${P}_devenv-s3-data":/data -v "$PWD/$BK":/bk:ro alpine:3 tar xzf /bk/devenv-s3-data.tar.gz -C /data; }
-scripts/prepare.sh && docker compose build paperclip
-docker compose up -d --force-recreate buzz-minio buzz-minio-init devenv-s3
+docker compose up -d --force-recreate buzz-minio buzz-minio-init devenv-s3 paperclip   # no --build
 docker compose up -d
 tests/connectivity.sh
 ```
 
 The `git checkout` leaves the two files modified in the working tree; that is
-the rolled-back state until the cutover is retried.
+the rolled-back state until the cutover is retried. While rolled back, never
+`--build paperclip`: the old Dockerfile no longer builds anywhere. Keep the
+`paperclip:rollback-pre-silo` tag until the cutover has succeeded.
 
 ## podenv — nested container leases
 

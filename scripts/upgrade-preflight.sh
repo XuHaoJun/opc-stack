@@ -277,7 +277,7 @@ buzz)
       note "      1. back up the buzz-miniodata volume"
       note "      2. bump the pins in docker-compose.yml (buzz-minio, buzz-minio-init, devenv-s3) and patches/paperclip/Dockerfile"
       note "      3. docker compose up -d --force-recreate buzz-minio buzz-minio-init devenv-s3"
-      note "      4. rebuild paperclip (docker compose up -d --build paperclip)"
+      note "      4. rebuild paperclip (docker compose up -d --build paperclip), then docker compose up -d (resumes what the backup stopped)"
       note "      5. run tests/s3-pins.sh --pull, tests/devenv-s3.sh, and a Buzz media upload/download check"
       note "      6. read the mc release notes; from 20261112 onward policy JSON is decoded strictly"
     else

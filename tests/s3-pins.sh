@@ -4,7 +4,9 @@
 # Proves: no minio/* image is left anywhere in compose or patches Dockerfiles;
 # every OPC S3 server/client image equals Buzz upstream's pinned pgsty/silo and
 # pgsty/mc (canonical: upstream/buzz/deploy/compose/compose.yml), or is newer
-# with a same-line comment giving the reason; and upstream's own 4 copies agree.
+# with a reason comment (compose: same-line `#`; Dockerfile: a
+# `# newer than upstream: <reason>` line directly above the FROM); and
+# upstream's own 4 copies agree.
 # "Newer" = lexical compare of the RELEASE.<timestamp> tag.
 #
 # --pull adds (e): both pins resolve on the registry. It runs with an EMPTY
@@ -63,7 +65,7 @@ check_pin() {
     if grep -qE '#[[:space:]]*[^[:space:]]+' <<<"$line"; then
       pass "$label is newer than canonical with a reason comment"
     else
-      fail "$label is newer than canonical but has no same-line reason comment: $line"
+      fail "$label is newer than canonical but has no reason comment (compose: same-line #; Dockerfile: '# newer than upstream: ...' above FROM): $line"
     fi
     return
   fi
@@ -92,8 +94,19 @@ for s in "${SERVER_SERVICES[@]}"; do check_pin "$s image" "$(image_line "$s")" "
 
 # (c) client pin
 for s in "${CLIENT_SERVICES[@]}"; do check_pin "$s image" "$(image_line "$s")" "$MC_PIN"; done
-check_pin "paperclip minio-client FROM" \
-  "$(grep -E '^FROM .* AS minio-client' patches/paperclip/Dockerfile | sed -E 's/^FROM //')" "$MC_PIN"
+# Dockerfile: a `#` after the instruction is NOT a comment (it breaks the build),
+# so the reason for a newer pin lives on the line directly above the FROM, as
+# `# newer than upstream: <reason>`. The generic header comment there does not
+# count, or every newer pin would pass vacuously.
+DF=patches/paperclip/Dockerfile
+df_from="$(grep -E '^FROM .* AS minio-client' "$DF" | sed -E 's/^FROM //')"
+if [[ "$df_from" == *"#"* ]]; then
+  fail "paperclip minio-client FROM has an inline '#': Docker does not treat it as a comment — put '# newer than upstream: <reason>' on the line above"
+else
+  df_reason="$(awk '/^FROM .* AS minio-client/ {print prev; exit} {prev=$0}' "$DF" \
+    | grep -iE '^#[[:space:]]*newer than upstream:[[:space:]]*[^[:space:]]' || true)"
+  check_pin "paperclip minio-client FROM" "${df_from}${df_reason:+ $df_reason}" "$MC_PIN"
+fi
 
 # (d) upstream's 4 copies agree
 UP=(upstream/buzz/docker-compose.yml upstream/buzz/docker-compose.harness.yml
