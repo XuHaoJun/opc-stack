@@ -173,7 +173,8 @@ Hermes `v1.0.0` changes how the Buzz front door runs (config `_config_version`
   WebSocket endpoints (shell/PTY, `/api/ws`, events) are off, and it never starts or replaces a gateway
   (`OPC_HERMES_DASHBOARD_OBSERVER=1`, `OPC_HERMES_GATEWAY_ATTACH_ONLY=1`). The HTTP Files page is not
   gated, so a signed-in operator can still read the chief's key files there
-  (`.agent.nsec`, `.opc/git/.nostr-key`). Use
+  (`.agent.nsec`, `.paperclip-api.key`, `.opc-control.key`,
+  `.opc/git/.nostr-key`). Use
   the Webapp below to talk to the chief outside Buzz. The cross-container
   `hermes-native-shared-home` / `hermes-native-tui` overlays are gone.
 - **Sign-in variable.** Only `HERMES_DASHBOARD_PASSWORD` is supported; the

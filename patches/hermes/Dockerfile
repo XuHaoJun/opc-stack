@@ -537,7 +537,7 @@ RUN mkdir -p /opt/data && chmod 0644 /opt/hermes/tools/facts.json && \
 ENV HERMES_PYTHON=/opt/hermes/.venv/bin/python
 VOLUME [ "/opt/data" ]
 
-# ---------- OPC stack overlay: nix tool persistence + kanban-off seed ----------
+# ---------- OPC stack overlay: nix tool persistence + managed scope (kanban off) ----------
 # Managed scope (hermes_cli/managed_scope.py): /etc/hermes/config.yaml is
 # deep-merged ON TOP of every home's config.yaml on every load (lists replace,
 # not merge), and save_config strips its leaves from user writes. That makes
