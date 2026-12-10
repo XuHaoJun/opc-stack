@@ -174,7 +174,7 @@ fi
 # so assert them instead of assuming. A gate that hardcoded a port, or that
 # read $REPO_ROOT/.env, would silently probe the LIVE stack and report the
 # rehearsal green.
-GATES="tests/model-seed.sh tests/audit-bootstrap.sh tests/memory-ingress.sh tests/opc-paperclip.sh tests/event-bridge.sh tests/buzz-event-gate.sh tests/connectivity.sh tests/migrations.sh tests/paperclip-workspace-routing.sh tests/scientist.sh tests/podenv.sh tests/devenv-s3.sh tests/devenv-rabbitmq.sh tests/memory-scope.sh tests/webapp.sh tests/event-identity.sh tests/event-loop.sh tests/autonomy.sh tests/admission.sh tests/force-stop.sh tests/event-failed.sh"
+GATES="tests/model-seed.sh tests/audit-bootstrap.sh tests/memory-ingress.sh tests/opc-paperclip.sh tests/event-bridge.sh tests/buzz-event-gate.sh tests/s3-pins.sh tests/connectivity.sh tests/migrations.sh tests/paperclip-workspace-routing.sh tests/scientist.sh tests/podenv.sh tests/devenv-s3.sh tests/devenv-rabbitmq.sh tests/memory-scope.sh tests/webapp.sh tests/event-identity.sh tests/event-loop.sh tests/autonomy.sh tests/admission.sh tests/force-stop.sh tests/event-failed.sh"
 step "preflight: gates are relocatable"
 for g in $GATES; do
     [ -x "$REPO_ROOT/$g" ] || die "$g missing or not executable"
@@ -182,7 +182,8 @@ for g in $GATES; do
         die "$g does not cd to its own repo root — it would not follow the clone"
     # Two kinds of gate need no env file of their own:
     #  - pure file/offline checks (model-seed, audit-bootstrap, memory-ingress,
-    #    opc-paperclip, event-bridge, buzz-event-gate read no .env);
+    #    opc-paperclip, event-bridge, buzz-event-gate read no .env; s3-pins only
+    #    runs `docker compose config`, which reads the clone's .env itself);
     #  - gates that address the stack only through `docker compose exec`
     #    (event-identity, event-loop, autonomy, admission, force-stop,
     #    event-failed). Their 127.0.0.1 URLs are CONTAINER-internal, and compose
@@ -192,7 +193,7 @@ for g in $GATES; do
     case "$g" in
         tests/model-seed.sh | tests/audit-bootstrap.sh | tests/memory-ingress.sh | \
         tests/opc-paperclip.sh | \
-        tests/event-bridge.sh | tests/buzz-event-gate.sh | \
+        tests/event-bridge.sh | tests/buzz-event-gate.sh | tests/s3-pins.sh | \
         tests/event-identity.sh | tests/event-loop.sh | tests/autonomy.sh | \
         tests/admission.sh | tests/force-stop.sh | tests/event-failed.sh) ;;
         *) grep -q 'opc_load_env \./\.env' "$REPO_ROOT/$g" || \

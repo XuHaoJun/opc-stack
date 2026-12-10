@@ -1199,7 +1199,7 @@ docker compose exec frontdoor hermes --version
 ## devenv — shared backends (postgres, valkey, RabbitMQ, S3)
 
 `devenv` is the shared, multi-tenant lane: one PostgreSQL 18 + pgvector server,
-one Valkey 9.1 server, one RabbitMQ 4.3 broker, and one RustFS S3 server. Each
+one Valkey 9.1 server, one RabbitMQ 4.3 broker, and one Silo S3 server. Each
 lease gets backend-specific credentials; RabbitMQ uses one untagged user and
 one vhost. Applications read the workspace `.env`; nothing else knows devenv
 exists.
@@ -1216,7 +1216,7 @@ docker compose exec -it paperclip devenv release demo
 
 `devenv list` shows the S3 bucket and RabbitMQ vhost from the control registry;
 it does not contact either optional backend. Leases therefore stay visible
-when RustFS or RabbitMQ is down. Host S3 inspection uses the tenant `.env`
+when Silo or RabbitMQ is down. Host S3 inspection uses the tenant `.env`
 with the loopback endpoint substituted:
 
 ```bash
@@ -1251,6 +1251,129 @@ docker compose up -d --build paperclip
 docker compose up -d devenv-s3 devenv-rabbitmq
 ```
 
+### Existing machine: S3 → Silo (once)
+
+`minio/minio` and `minio/mc` are gone from Docker Hub, so `buzz-minio`,
+`buzz-minio-init`, `devenv-s3` and Paperclip's `minio-client` stage now run
+`pgsty/silo` / `pgsty/mc`, pinned to Buzz upstream (pin policy and future bumps:
+[docs/agents/build-and-upgrades.md](docs/agents/build-and-upgrades.md)). A clean
+machine needs nothing here. On a machine that already ran the old images:
+`buzz-miniodata` keeps its name and Silo opens it in place (Silo keeps
+MinIO's `.minio.sys` / `xl-single` layout; the backups below are the safety
+net); `devenv-s3` moves to a **new** volume, `devenv-s3-silo-data`, because
+Silo cannot read RustFS's on-disk format. The old `devenv-s3-data` is never
+deleted automatically.
+
+Run every block from the repo root, in one shell, after checking out the new
+code. **1. Precondition** — no devenv lease may own a bucket, or that lease
+comes back as an empty bucket after reprovision (proceed only if you accept
+that explicitly):
+
+```bash
+. scripts/load-env.sh && opc_load_env .env
+P="${COMPOSE_PROJECT_NAME:-opc}"
+BUCKET="${BUZZ_S3_BUCKET:-buzz-media}"
+SILO=$(grep -m1 -oE 'pgsty/silo:[^ ]+' docker-compose.yml)
+MC=$(grep -m1 -oE 'pgsty/mc:[^ ]+' docker-compose.yml)
+docker compose exec -T devenv-pg psql -U postgres -d devenv_control -tAc \
+  "SELECT count(*) FROM devenv_tenant WHERE s3_bucket IS NOT NULL"   # must print 0
+```
+
+**2. Backups.** The old images cannot be pulled any more — the local cache is
+the only copy, so save it first (check the digests match:
+`minio/minio@sha256:14cea493…`, `minio/mc@sha256:a7fe349e…`,
+`rustfs/rustfs@sha256:800cf3f3…`). The Buzz media copy runs while
+`buzz-minio` is still up; `backup-volumes.sh buzz` then stops the whole buzz
+component.
+
+```bash
+BK="backups/s3-silo-$(date +%Y%m%dT%H%M%S)"; (umask 077; mkdir -p "$BK")
+for i in minio/minio:latest minio/mc:latest rustfs/rustfs:1.0.0-rc.3; do
+  docker image inspect --format '{{index .RepoDigests 0}}' "$i"
+done
+docker save -o "$BK/images-old.tar" minio/minio:latest minio/mc:latest rustfs/rustfs:1.0.0-rc.3
+docker pull "$SILO" && docker pull "$MC" && docker save -o "$BK/images-new.tar" "$SILO" "$MC"
+git log -n1 --format=%H -S'image: minio/minio:latest' -- docker-compose.yml > "$BK/silo-commit"
+
+# logical copy of Buzz media + key/size/etag manifest + anonymous policy
+mkdir -p "$BK/buzz-media"
+docker run --rm --network "container:$(docker compose ps -q buzz-minio)" \
+  -e AK="$BUZZ_S3_ACCESS_KEY" -e SK="$BUZZ_S3_SECRET_KEY" -e B="$BUCKET" \
+  -v "$PWD/$BK":/bk --entrypoint sh "$MC" -c '
+    mc alias set old http://127.0.0.1:9000 "$AK" "$SK" >/dev/null &&
+    mc mirror "old/$B" /bk/buzz-media &&
+    mc ls --recursive --json "old/$B" > /bk/buzz-media.before.json &&
+    mc anonymous get "old/$B"'                    # expect: private
+
+bash .claude/skills/upgrade-opc-stack/scripts/backup-volumes.sh buzz "$BK/volumes" minio silo
+
+docker compose stop devenv-s3
+docker run --rm -v "${P}_devenv-s3-data":/data:ro -v "$PWD/$BK":/bk alpine:3 \
+  tar czf /bk/devenv-s3-data.tar.gz -C /data .
+(cd "$BK" && sha256sum images-*.tar devenv-s3-data.tar.gz > s3-silo.sha256 && sha256sum -c s3-silo.sha256)
+(cd "$BK/volumes" && sha256sum -c manifest.sha256)
+```
+
+**3. Apply.**
+
+```bash
+scripts/prepare.sh
+docker compose build paperclip
+docker compose up -d --force-recreate buzz-minio buzz-minio-init devenv-s3
+docker compose up -d        # everything the backup stopped, plus the new paperclip
+```
+
+**4. Verify.** All three gates green, the media manifest unchanged (key, size,
+etag), and the bucket still `private`. Then upload and download one file
+through Buzz.
+
+```bash
+tests/s3-pins.sh --pull
+tests/connectivity.sh
+tests/devenv-s3.sh
+docker run --rm --network "container:$(docker compose ps -q buzz-minio)" \
+  -e AK="$BUZZ_S3_ACCESS_KEY" -e SK="$BUZZ_S3_SECRET_KEY" -e B="$BUCKET" \
+  -v "$PWD/$BK":/bk --entrypoint sh "$MC" -c '
+    mc alias set new http://127.0.0.1:9000 "$AK" "$SK" >/dev/null &&
+    mc ls --recursive --json "new/$B" > /bk/buzz-media.after.json &&
+    mc anonymous get "new/$B"'                    # expect: private
+for f in before after; do jq -r '[.key,.size,.etag]|@tsv' "$BK/buzz-media.$f.json" | sort > "$BK/buzz-media.$f.tsv"; done
+diff "$BK/buzz-media.before.tsv" "$BK/buzz-media.after.tsv" && echo "media manifest unchanged"
+```
+
+**5. Remove the old devenv volume** — only after step 4 is green, and only
+if its tar exists. Keep `$BK`.
+
+```bash
+[ -s "$BK/devenv-s3-data.tar.gz" ] && docker volume rm "${P}_devenv-s3-data"
+```
+
+**6. Rollback** (if step 3 or 4 fails). Swapping the image back is **not**
+enough: Silo may rewrite `.minio.sys`, and the old binary is not guaranteed to
+read it, so restore the `buzz-miniodata` tar as well. Media uploaded after the
+cutover is lost. This restores only `buzz-miniodata`; `restore-volumes.sh buzz`
+would also roll back the relay database and keys.
+
+```bash
+docker compose stop buzz buzz-minio buzz-minio-init devenv-s3
+docker run --rm -v "${P}_buzz-miniodata":/data -v "$PWD/$BK/volumes":/bk:ro alpine:3 \
+  sh -c 'find /data -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + && tar xzf /bk/buzz-miniodata.tar.gz -C /data'
+docker load -i "$BK/images-old.tar"
+docker tag minio/mc:latest minio/mc:RELEASE.2025-08-13T08-35-41Z   # the old Dockerfile's FROM
+git checkout "$(cat "$BK/silo-commit")^" -- docker-compose.yml patches/paperclip/Dockerfile
+# if step 5 already ran, recreate the old devenv volume from its tar:
+docker volume inspect "${P}_devenv-s3-data" >/dev/null 2>&1 || {
+  docker volume create "${P}_devenv-s3-data" >/dev/null
+  docker run --rm -v "${P}_devenv-s3-data":/data -v "$PWD/$BK":/bk:ro alpine:3 tar xzf /bk/devenv-s3-data.tar.gz -C /data; }
+scripts/prepare.sh && docker compose build paperclip
+docker compose up -d --force-recreate buzz-minio buzz-minio-init devenv-s3
+docker compose up -d
+tests/connectivity.sh
+```
+
+The `git checkout` leaves the two files modified in the working tree; that is
+the rolled-back state until the cutover is retried.
+
 ## podenv — nested container leases
 
 `devenv` above is the shared, multi-tenant, modern lane. `podenv` is the other half — **a whole container,
@@ -1266,7 +1389,7 @@ and in `AGENTS.md` 架構; operator commands for list/release are shown above.
 **Always try devenv first.** The CLI enforces this mechanically: asking
 podenv for a postgres/pgvector/valkey/redis/RabbitMQ image (by name, tag,
 digest, or registry alias) is refused with the devenv command to run instead.
-S3 image families (`s3`, `minio`, `rustfs`) are likewise routed to
+S3 image families (`s3`, `minio`, `rustfs`, `silo`) are likewise routed to
 `devenv provision --with s3`.
 Common commands (run inside the `paperclip` container, same as `devenv`):
 

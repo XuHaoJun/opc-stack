@@ -1,5 +1,7 @@
 # Devenv S3 Object Storage (RustFS) — Design Spec
 
+> **已被 [`2026-12-10-s3-to-silo-design.md`](2026-12-10-s3-to-silo-design.md) 取代** (server 由 RustFS 換成 Silo、volume 改名 `devenv-s3-silo-data`)。下文的 provider 契約、隔離與 lifecycle 仍適用; RustFS 專屬的 image、env、相容性與授權敘述是歷史紀錄。
+
 日期: 2026-08-22
 狀態: 設計已批准，待實作
 

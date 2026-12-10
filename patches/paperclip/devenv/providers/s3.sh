@@ -1,5 +1,5 @@
 #!/bin/sh
-# devenv s3 provider — RustFS object storage.
+# devenv s3 provider — Silo (MinIO-compatible) object storage.
 #
 # Contract (see the spec's "Resource provider 契約"):
 #   s3_provision <key> <slug>   idempotent create, prints KEY=VALUE lines
