@@ -41,7 +41,8 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set
 
 # `_meta.buzz.memoryEvents` — see the frozen contract in the spec (§3). Other channels
-# (the Webapp) use the sibling `_meta.opc.memoryEvents` with explicit `channel`/`principal`.
+# (the Webapp) use the sibling `_meta.opc.memoryEvents` with explicit `channel`/`principal`;
+# channel "buzz" is reserved there (dropped as `reserved-channel`).
 _META_NAMESPACE = "buzz"
 _OPC_NAMESPACE = "opc"
 _META_KEY = "memoryEvents"
@@ -107,10 +108,6 @@ def _opc_identity(event: Dict[str, Any]) -> Optional[tuple]:
     principal = principal.strip().lower()
     if not _CHANNEL_RE.match(channel) or not principal:
         return None
-    if channel == _BUZZ_CHANNEL:
-        principal = _hex(principal)
-        if principal is None:
-            return None
     return channel, principal
 
 
@@ -177,7 +174,7 @@ def project(metas: List[Any], trusted_writers: Set[str]) -> Projection:
         drop = Drop(
             "unknown-role",
             content=content,
-            sender_pubkey=principal if channel == _BUZZ_CHANNEL else None,
+            sender_pubkey=principal if namespace == _META_NAMESPACE else None,
             event_id=_text(event.get("eventId")) or None,
             channel_id=_text(event.get("channelId")) or None,
             channel=channel,
@@ -185,6 +182,10 @@ def project(metas: List[Any], trusted_writers: Set[str]) -> Projection:
         role = event.get("role")
         if role != _TRIGGER_ROLE:
             drop.reason = "prior-event" if role == _PRIOR_ROLE else "unknown-role"
+        elif namespace == _OPC_NAMESPACE and channel == _BUZZ_CHANNEL:
+            # Buzz provenance only ever comes from `_meta.buzz`, which buzz-acp fills from the
+            # signed event. An `opc` event naming channel "buzz" is a claim nothing verified.
+            drop.reason = "reserved-channel"
         elif principal is None:
             drop.reason = "no-author-pubkey" if namespace == _META_NAMESPACE else "no-principal"
         elif f"{channel}:{principal}" not in trusted_writers:

@@ -235,8 +235,13 @@ assert project(buzz, {f"buzz:{H}"}).capture == "b1"
 assert project(web, {"webapp:owner"}).capture == "w1"
 assert project(web, {f"buzz:{H}"}).capture is None
 assert project(web, {"buzz:owner"}).capture is None
-spoof = [{"opc": {"memoryEvents": [{"channel": "buzz", "principal": H.upper(), "role": "trigger", "content": "x"}]}}]
-assert project(spoof, {f"buzz:{H}"}).capture == "x"
+# Buzz provenance comes only from `_meta.buzz` (buzz-acp, from the signed event): an `opc`
+# event that claims channel "buzz" is dropped even when it names a trusted Buzz pubkey.
+for claim in ("buzz", " BUZZ "):
+    spoof = [{"opc": {"memoryEvents": [{"channel": claim, "principal": H.upper(), "role": "trigger", "content": "x"}]}}]
+    p = project(spoof, {f"buzz:{H}"})
+    assert p.capture is None and [d.reason for d in p.drops] == ["reserved-channel"], (claim, p)
+    assert p.drops[0].channel == "buzz" and p.drops[0].sender_pubkey is None, p.drops
 p = project([{"opc": {"memoryEvents": [{"role": "trigger", "content": "y"}]}}], {"webapp:owner"})
 assert p.drops[0].reason == "no-principal", p.drops
 both = [{"buzz": buzz[0]["buzz"], "opc": web[0]["opc"]}]
