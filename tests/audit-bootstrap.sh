@@ -146,7 +146,7 @@ hasall "Fullstack concurrency has a managed default" patches/paperclip/opc-paper
 # branch, so pointing the real command at another tenant left this row green
 # (RED-tested, fix round 1).
 has "devenv lease: devenv-expert-leases one-shot"     docker-compose.yml                     'devenv provision scientist --env-file /keys/devenv-scientist.env'
-has "devenv S3 durable volume" docker-compose.yml 'devenv-s3-data:/data'
+has "devenv S3 durable volume" docker-compose.yml 'devenv-s3-silo-data:/data'
 has "devenv S3 root credential source" docker-compose.yml 'DEVENV_S3_ROOT_PASSWORD'
 has "devenv S3 schema producer" patches/paperclip/devenv/bootstrap.sql 'ADD COLUMN IF NOT EXISTS s3_bucket'
 has "paperclip carries pinned mc" patches/paperclip/Dockerfile 'RELEASE.2026-09-16T00-00-00Z@sha256:cfc83108'

@@ -1232,20 +1232,19 @@ services:
       DEVENV_VALKEY_PASSWORD: ${DEVENV_VALKEY_PASSWORD:-devenv}
 
   devenv-s3:
-    image: rustfs/rustfs:1.0.0-rc.3@sha256:800cf3f352a0a27e3275ca854a51f0027975d7acc7a0d52089a35bcc9fcbf0b5
+    image: pgsty/silo:RELEASE.2026-09-16T00-00-00Z@sha256:635197cb9f36d01bee221d34d1c7d7960f6a95c48b0b6c01d99cd13bdae51a46
     restart: unless-stopped
+    command: ["server", "/data"]
     environment:
-      RUSTFS_VOLUMES: /data
-      RUSTFS_ADDRESS: 0.0.0.0:9000
-      RUSTFS_CONSOLE_ENABLE: "false"
-      RUSTFS_ACCESS_KEY: ${DEVENV_S3_ROOT_USER:-devenv-admin}
-      RUSTFS_SECRET_KEY: ${DEVENV_S3_ROOT_PASSWORD:-devenv-object-storage}
+      MINIO_ROOT_USER: ${DEVENV_S3_ROOT_USER:-devenv-admin}
+      MINIO_ROOT_PASSWORD: ${DEVENV_S3_ROOT_PASSWORD:-devenv-object-storage}
+      MINIO_BROWSER: "off"
     ports:
       - "127.0.0.1:${DEVENV_S3_PORT:-9002}:9000"
     volumes:
-      - devenv-s3-data:/data
+      - devenv-s3-silo-data:/data
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health"]
+      test: ["CMD", "silo", "healthcheck", "cluster"]
       interval: 5s
       timeout: 5s
       retries: 30
@@ -1531,7 +1530,7 @@ volumes:
   opc-prototyper-home:
   devenv-pg-data:
   devenv-valkey-data:
-  devenv-s3-data:
+  devenv-s3-silo-data:
   devenv-rabbitmq-data:
   buzz-pgdata:
   buzz-redisdata:

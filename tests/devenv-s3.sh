@@ -9,23 +9,26 @@ fail() { printf 'FAIL  %s\n' "$1"; FAIL=$((FAIL + 1)); }
 check() { local label="$1"; shift; if "$@" >/dev/null 2>&1; then pass "$label"; else fail "$label"; fi; }
 
 COMPOSE_JSON="$(docker compose config --format json)"
-check "RustFS image is pinned" jq -e '
-  .services["devenv-s3"].image ==
-  "rustfs/rustfs:1.0.0-rc.3@sha256:800cf3f352a0a27e3275ca854a51f0027975d7acc7a0d52089a35bcc9fcbf0b5"
+SILO_PIN="pgsty/silo:RELEASE.2026-09-16T00-00-00Z@sha256:635197cb9f36d01bee221d34d1c7d7960f6a95c48b0b6c01d99cd13bdae51a46"
+check "Silo image is pinned" jq -e --arg pin "$SILO_PIN" '
+  .services["devenv-s3"].image == $pin
 ' <<<"$COMPOSE_JSON"
-check "RustFS data uses a named volume" jq -e '
+check "Silo data uses a named volume" jq -e '
   any(.services["devenv-s3"].volumes[];
-      .source == "devenv-s3-data" and .target == "/data")
+      .source == "devenv-s3-silo-data" and .target == "/data")
 ' <<<"$COMPOSE_JSON"
 check "S3 host port is loopback only" jq -e '
   any(.services["devenv-s3"].ports[];
       .target == 9000 and .host_ip == "127.0.0.1")
 ' <<<"$COMPOSE_JSON"
-check "RustFS console is disabled" jq -e '
-  .services["devenv-s3"].environment.RUSTFS_CONSOLE_ENABLE == "false" and
+check "Silo console is disabled" jq -e '
+  .services["devenv-s3"].environment.MINIO_BROWSER == "off" and
   all(.services["devenv-s3"].ports[]; .target != 9001)
 ' <<<"$COMPOSE_JSON"
-check "Paperclip is not health-gated by RustFS" jq -e '
+check "Silo serves /data" jq -e '
+  .services["devenv-s3"].command == ["server","/data"]
+' <<<"$COMPOSE_JSON"
+check "Paperclip is not health-gated by S3" jq -e '
   .services.paperclip.depends_on["devenv-s3"] == null
 ' <<<"$COMPOSE_JSON"
 
@@ -97,22 +100,23 @@ check "presigned download needs no credentials" pc sh -ec '
   unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
   [ "$(curl -fsS "$url" | wc -c)" -eq 73400320 ]
 '
-check "RustFS force-recreate succeeds" docker compose up -d --force-recreate devenv-s3
+check "Silo force-recreate succeeds" docker compose up -d --force-recreate devenv-s3
 ready=0
 for _ in $(seq 1 30); do
-  if curl -fsS "http://127.0.0.1:${DEVENV_S3_PORT:-9002}/health" >/dev/null 2>&1; then
+  if curl -fsS "http://127.0.0.1:${DEVENV_S3_PORT:-9002}/minio/health/cluster" >/dev/null 2>&1; then
     ready=1
     break
   fi
   sleep 2
 done
-if [ "$ready" -eq 1 ]; then pass "RustFS returns healthy"; else fail "RustFS returns healthy"; fi
+if [ "$ready" -eq 1 ]; then pass "Silo returns healthy"; else fail "Silo returns healthy"; fi
 
-# /health answers before RustFS finishes startup_finalization, and in that window
-# every authenticated S3 call fails with "Service not ready: waiting for
-# startup_finalization" — which mc surfaces as "Object does not exist", so the
-# durability check below reads a lost object when nothing was lost. Wait for the
-# API itself, not the health endpoint.
+# On Silo, /minio/health/live and /minio/health/ready return 200 before IAM is
+# initialized; only /minio/health/cluster returns 503 until the object layer and
+# IAM are ready. Even so, an authenticated call is the real proof the API serves
+# requests (a not-ready window surfaces through mc as "Object does not exist",
+# which would make the durability check below read a lost object when nothing
+# was lost), so keep waiting on the API itself, not just the health endpoint.
 api_ready=0
 for _ in $(seq 1 30); do
   if pc sh -ec '. /tmp/s3-gate-a.env; export MC_CONFIG_DIR=/tmp/mc-a; mc ls "tenant/$S3_BUCKET" >/dev/null 2>&1'; then
@@ -121,7 +125,7 @@ for _ in $(seq 1 30); do
   fi
   sleep 2
 done
-if [ "$api_ready" -eq 1 ]; then pass "RustFS S3 API serves requests after recreate"; else fail "RustFS S3 API serves requests after recreate"; fi
+if [ "$api_ready" -eq 1 ]; then pass "Silo S3 API serves requests after recreate"; else fail "Silo S3 API serves requests after recreate"; fi
 
 check "object and IAM survive recreate" pc sh -ec '
   . /tmp/s3-gate-a.env; export MC_CONFIG_DIR=/tmp/mc-a

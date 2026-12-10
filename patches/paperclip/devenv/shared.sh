@@ -61,6 +61,7 @@ redis=valkey
 s3=s3
 minio=s3
 rustfs=s3
+silo=s3
 rabbitmq=rabbitmq
 FAMILIES
 }

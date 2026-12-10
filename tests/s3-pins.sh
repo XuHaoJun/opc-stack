@@ -33,8 +33,8 @@ if [[ $(wc -l <<<"$SILO_PIN") -ne 1 || -z "$SILO_PIN" || $(wc -l <<<"$MC_PIN") -
 fi
 pass "canonical pins readable from $CANON"
 
-# Services checked against the server pin (Task 2 adds devenv-s3).
-SERVER_SERVICES=(buzz-minio)
+# Services checked against the server pin.
+SERVER_SERVICES=(buzz-minio devenv-s3)
 CLIENT_SERVICES=(buzz-minio-init)
 
 tag_of() { sed -E 's/.*:(RELEASE\.[0-9TZ-]+)@.*/\1/' <<<"$1"; }
