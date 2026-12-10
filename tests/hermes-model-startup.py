@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise patched startup in a disposable image; no network or persistent volumes."""
+import os
 from pathlib import Path
 import subprocess
 
@@ -127,13 +128,25 @@ with tempfile.TemporaryDirectory(prefix='opc-startup-regression-') as directory:
     assert load_env_file(default_env)['OPENAI_API_KEY'] == 'third-fixture-key'
     assert load_env_file(default_env)['OPENAI_BASE_URL'] == 'https://operator.invalid/v1'
     print('PASS operator endpoint blocks key rotation before publishing a mixed pair')
+
+    # Upstream migrates only $HERMES_HOME/config.yaml at boot and a profile's file only when the
+    # profile is created; the entrypoint migrates existing expert profiles itself.
+    profile_cfg = homes[1] / 'config.yaml'
+    profile_cfg.write_text(profile_cfg.read_text().replace('_config_version: 57', '_config_version: 52'))
+    assert '_config_version: 52' in profile_cfg.read_text()
+    result = boot(gateway, 'gateway', 'fourth-model', 'fourth-key', 'https://fourth.invalid/v1')
+    assert hermes_yaml.safe_load(profile_cfg.read_text())['_config_version'] == 57, result.stdout + result.stderr
+    assert 'config-migration' not in result.stderr, result.stderr
+    assert hermes_yaml.safe_load(profile_cfg.read_text())['platforms']['api_server']['enabled'] is False
+    print('PASS an existing expert profile config.yaml is migrated to the current schema at boot')
 '''
 
 
 def main():
     repo = Path(__file__).resolve().parents[1]
-    image = subprocess.check_output(['docker', 'compose', 'images', '-q', 'hermes'],
-                                    cwd=repo, text=True).strip()
+    # OPC_HERMES_IMAGE names an image directly (e.g. a side build), without asking compose.
+    image = os.environ.get('OPC_HERMES_IMAGE') or subprocess.check_output(
+        ['docker', 'compose', 'images', '-q', 'hermes'], cwd=repo, text=True).strip()
     if not image:
         raise SystemExit('Build the Hermes image before running this gate.')
     sources = {
