@@ -169,9 +169,11 @@ Hermes `v1.0.0` changes how the Buzz front door runs (config `_config_version`
   `platforms.buzz.enabled: false` and lazy installs off, so the dashboard or a
   hand edit cannot change them. Old seed lines left in an existing `config.yaml`
   are harmless; managed scope overrides them.
-- **Dashboard is an observer.** It has no Chat tab (`/chat`, `/api/pty`,
-  `/api/ws`, `/api/events` are off) and never starts or replaces a gateway
-  (`OPC_HERMES_DASHBOARD_OBSERVER=1`, `OPC_HERMES_GATEWAY_ATTACH_ONLY=1`). Use
+- **Dashboard is an observer.** It has no Chat tab, the embedded-chat
+  WebSocket endpoints (shell/PTY, `/api/ws`, events) are off, and it never starts or replaces a gateway
+  (`OPC_HERMES_DASHBOARD_OBSERVER=1`, `OPC_HERMES_GATEWAY_ATTACH_ONLY=1`). The HTTP Files page is not
+  gated, so a signed-in operator can still read the chief's key files there
+  (`.agent.nsec`, `.opc/git/.nostr-key`). Use
   the Webapp below to talk to the chief outside Buzz. The cross-container
   `hermes-native-shared-home` / `hermes-native-tui` overlays are gone.
 - **Sign-in variable.** Only `HERMES_DASHBOARD_PASSWORD` is supported; the
@@ -185,7 +187,9 @@ Hermes `v1.0.0` changes how the Buzz front door runs (config `_config_version`
 
 Verify with `tests/migrations.sh hermes`, `tests/connectivity.sh`,
 `tests/scientist.sh`, `tests/memory-scope.sh` and `tests/webapp.sh` (the last two
-are disruptive: they restart or kill the frontdoor gateway).
+are disruptive: `memory-scope.sh` stops and restarts `tencentdb-core`; `webapp.sh` kills
+the frontdoor gateway, restarts and recreates `frontdoor`, and briefly edits its
+`config.yaml`).
 Both images retain the selected release/commit stamps and the gateway image's
 upstream `/opt/hermes/uv-cache` seed.
 
@@ -468,7 +472,9 @@ Then open that URL on the phone and sign in with `HERMES_DASHBOARD_USERNAME` /
   host-local only: with credentials set it still signs in, but only on the
   loopback-published port.
 - Blank credentials do not break Buzz: the Webapp just stays off and the gateway
-  falls back to its private listener.
+  falls back to its private listener. (Compose still needs the credentials set:
+  `hermes-dashboard` declares them with `:?`, so `docker compose up` fails on a
+  blank `.env` even though the frontdoor itself has no such check.)
 - A gateway restart signs the phone out (no signing secret is configured on
   purpose); sign in again.
 - The login keeps tailnet strangers out; it does not protect against the chief

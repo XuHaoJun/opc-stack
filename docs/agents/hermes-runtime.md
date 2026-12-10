@@ -32,7 +32,7 @@ uid 10000 跑 —— 所以**人**在 dashboard 上選 `agt-scientist` 然後開
 shell 讀得到那把 key。buzz wrapper 的 profile guard 擋不住這條: wrapper 尊重
 已經設好的 `BUZZ_PRIVATE_KEY`, 而 shell 裡本來就能 `cat`。
 
-**(v1.0.0 更新: 上面這條 `/chat` 路徑現在已被 `OPC_HERMES_DASHBOARD_OBSERVER=1` 關掉 —— 見下方「dashboard：觀察者」。以下是它存在時的取捨紀錄, 兩顆 volume 的掛載與其餘理由不變。)**
+**(v1.0.0 更新: `OPC_HERMES_DASHBOARD_OBSERVER=1` 只關掉上面這條 `/chat` shell 路徑 (`/api/console`、`/api/pty`、`/api/host-terminal`、`/api/ws`、`/api/pub`、`/api/events` 這些 WebSocket 端點), 但暴露**沒有消失**: HTTP Files API 不受該旗標管。dashboard 容器的 `HERMES_HOME=/opt/data` 就是前門 home, `_managed_files_policy` 把 Files 的根鎖在那裡; `/api/files/read` (`hermes_cli/web_routers/files.py`) 與 `/api/fs/read-text` 只拒絕上游 `_is_sensitive_filename` denylist 上的檔名 (`.env`、`auth.json`、`.netrc` 等), 而 OPC 的 `.agent.nsec` (參謀長的 Buzz key)、`.paperclip-api.key` 與 `.opc/git/.nostr-key` (agent git 簽章 key) 都不在清單上; 它們是 600、uid 10000, dashboard 也是 uid 10000, 所以經驗證的 operator 在 Files 頁仍讀得到。結論與下面兩個限定條件不變: operator 主動發起的已接受代價, 自主專家碰不到。見「dashboard：觀察者」。)**
 
 **這是已知且接受的代價, 不是漏洞回報。** 兩個限定條件是它可以被接受的原因:
 (1) 這條路徑**由人發起**, 不是 agent 自主 —— 專家 agent 自己跑在 `hermes` 容器,
@@ -111,7 +111,7 @@ OPC 必須成立的設定放上游的 managed scope: build 時 `COPY` 進 image 
 
 ### dashboard：觀察者, 待淘汰
 
-- `hermes-dashboard` 是**觀察者**: `OPC_HERMES_DASHBOARD_OBSERVER=1` 讓 `web_server.py` 的 `_DASHBOARD_EMBEDDED_CHAT_ENABLED` 為 False (上游刻意留的 one testable seam; `/chat`、`/api/pty`、`/api/ws`、`/api/events` 全停, SPA 的 Chat 分頁隱藏, `start_session_relay()` 回 `None`); `OPC_HERMES_GATEWAY_ATTACH_ONLY=1` 讓它只 discover 參謀長的 gateway (cron Run now、session mutation 失敗時回錯誤, 不啟動也不取代)。兩個旗標只受 env 控制 (compose), 不放 image 層級的 ENV; 只有 `=1` 才生效。我們**不動** `attach_only_reason()`, 改它會讓 dashboard 自己啟動 `HostedRoomService`。
+- `hermes-dashboard` 是**觀察者**: `OPC_HERMES_DASHBOARD_OBSERVER=1` 讓 `web_server.py` 的 `_DASHBOARD_EMBEDDED_CHAT_ENABLED` 為 False (上游刻意留的 one testable seam; 嵌入式 Chat 與其 WebSocket 端點 `/api/console`、`/api/pty`、`/api/host-terminal`、`/api/ws`、`/api/pub`、`/api/events` 全停, SPA 的 Chat 分頁隱藏, `start_session_relay()` 回 `None`)。**這不關 HTTP Files API**: operator 仍可從 Files 頁讀前門 home 的 `.agent.nsec` 與 `.opc/git/.nostr-key` (上游 denylist 不認得 OPC 的檔名), 取捨理由見上方專家隔離一節; `OPC_HERMES_GATEWAY_ATTACH_ONLY=1` 讓它只 discover 參謀長的 gateway (cron Run now、session mutation 失敗時回錯誤, 不啟動也不取代)。兩個旗標只受 env 控制 (compose), 不放 image 層級的 ENV; 只有 `=1` 才生效。我們**不動** `attach_only_reason()`, 改它會讓 dashboard 自己啟動 `HostedRoomService`。
 - 它保留的理由只剩「一次看全部 profile」與編輯 Config / Skills / Files; 上游正把管理頁移進 Webapp, **#160209 的決策 D3 仍開著**。一旦有著落, 就評估在 `hermes` gateway 也開 Webapp、拿掉 standalone dashboard, 連帶拿掉不變量 8 的 dashboard 例外。**每次 Hermes 升版都要看 #160209**。
 - dashboard 要等 frontdoor 先 seed `config.yaml`、而且從不自己 seed: 見上一節 (`OPC_DASHBOARD_HOME_WAIT_S`, 以及 frontdoor seed 必須 write-aside + rename)。
 

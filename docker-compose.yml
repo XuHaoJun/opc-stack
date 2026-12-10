@@ -636,7 +636,7 @@ services:
   # volume). The conversations the user has via Buzz run in the ACP agents
   # spawned by `frontdoor`; the standalone `hermes` gateway keeps its own
   # empty home. This dashboard-only container (no gateway supervisor → it
-  # never picks up pending agent work) serves Sessions / Logs / Chat
+  # never picks up pending agent work) serves Sessions / Logs (observer: no Chat)
   # against that shared home at http://localhost:9119. Logs page shows the
   # agent's live activity incl. chain-of-thought (frontdoor tees buzz-acp
   # output into /opt/data/logs/agent.log; see RUST_LOG on frontdoor).
@@ -662,8 +662,8 @@ services:
       # /keys/scientist.nsec. Without these edges a clean boot spends that
       # wait on every restart until all three land — and before wait_for_keys
       # was made non-fatal it was a ~180s crash-loop, not just a wait. The
-      # dashboard reads the first two for its /chat PTY; it never writes any
-      # of them.
+      # observer dashboard has no Chat PTY, but it runs this same entrypoint
+      # and so still waits on them; it never writes any of them.
       buzz-keys:
         condition: service_completed_successfully
       paperclip-bootstrap:
@@ -689,8 +689,8 @@ services:
       OPENAI_MODEL: ${OPENAI_MODEL:-deepseek-v4.1-flash}
       OMP_MODEL_CONTEXT_WINDOW: ${OMP_MODEL_CONTEXT_WINDOW:-}
       OMP_MODEL_MAX_TOKENS: ${OMP_MODEL_MAX_TOKENS:-}
-      # The /chat PTY's terminal runs omp against the provider seeded from
-      # OPENAI_BASE_URL (see patches/hermes/opc-model-seed.sh). This
+      # The observer dashboard has no Chat PTY, but the omp provider is still
+      # seeded from OPENAI_BASE_URL (see patches/hermes/opc-model-seed.sh). This
       # derivation stays for ad-hoc `omp --model opencode-go/...` runs.
       OPENCODE_API_KEY: ${OPENAI_API_KEY:-}
       GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
