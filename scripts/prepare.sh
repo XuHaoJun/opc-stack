@@ -114,42 +114,16 @@ check_identical "model seeding (hermes/paperclip)" \
 # frontdoor's file would be stripped from the frontdoor's config.yaml and never
 # enforced again: kanban back on, silently (invariant 2).
 check_managed_superset() {
-  local sub=patches/hermes/managed-config.yaml sup=patches/buzz/managed-config.yaml
-  if ! python3 - "$sub" "$sup" <<'PY'
-import sys
-
-def leaves(path):
-    try:
-        import yaml
-    except ImportError:
-        yaml = None
-    if yaml is None:
-        # No PyYAML on this host: compare the files' top-level lines instead.
-        # Every block in these files is one flow-style line, so "each hermes
-        # line appears verbatim in the buzz file" is the same check, stricter.
-        return {line: True for line in open(path, encoding="utf-8").read().splitlines()
-                if line.strip() and not line.lstrip().startswith("#")}
-    out = {}
-    def walk(node, prefix):
-        if isinstance(node, dict) and node:
-            for key, value in node.items():
-                walk(value, prefix + (str(key),))
-        else:
-            out[".".join(prefix)] = node
-    walk(yaml.safe_load(open(path, encoding="utf-8")) or {}, ())
-    return out
-
-sub, sup = leaves(sys.argv[1]), leaves(sys.argv[2])
-bad = [(k, v, sup.get(k, "<missing>")) for k, v in sub.items() if k not in sup or sup[k] != v]
-for key, want, got in bad:
-    print(f"      {key}: hermes={want!r} frontdoor={got!r}")
-sys.exit(1 if bad else 0)
-PY
-  then
-    echo "FAIL  managed scope: $sup must contain every leaf of $sub with the same value"
-    exit 1
-  fi
-  echo "SAME  managed scope (frontdoor ⊇ hermes)"
+  local sub=patches/hermes/managed-config.yaml sup=patches/buzz/managed-config.yaml rc=0
+  # PyYAML is optional on the host: without it the checker parses the files'
+  # flow-style subset itself, and refuses (exit 2, says what to install)
+  # anything outside it. Both paths compare leaves, never lines.
+  python3 scripts/check-managed-superset.py "$sub" "$sup" || rc=$?
+  case "$rc" in
+    0) echo "SAME  managed scope (frontdoor ⊇ hermes)" ;;
+    1) echo "FAIL  managed scope: $sup must contain every leaf of $sub with the same value"; exit 1 ;;
+    *) echo "FAIL  managed scope: could not compare $sub and $sup (see above)"; exit 1 ;;
+  esac
 }
 check_managed_superset
 
