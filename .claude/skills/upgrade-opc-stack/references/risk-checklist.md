@@ -103,11 +103,30 @@ memorized — this table is the starting hint list.
   gateway/dashboard two-writer race on `hermes-profiles` comes back (its
   symptom is an s6-log restart storm on
   `logs/gateways/<profile>/lock`, not a failing test).
-- **hermes** — Kanban must stay OFF (`agent.disabled_toolsets: [kanban]` +
-  dispatcher off in the seeded config.yaml; Paperclip is the only work
-  plane). New versions may change config schema → verify the entrypoint's
-  seeded config still parses and still disables kanban. PyPI `hermes-agent`
-  lags the git tag (0.19.0 vs 0.20.1): installs are editable-from-git-tag.
+- **hermes** — Kanban must stay OFF. Since v1.0.0 it is enforced by the managed
+  scope (`/etc/hermes/config.yaml` from `patches/{hermes,buzz}/managed-config.yaml`;
+  Paperclip is the only work plane), not by the seeded config.yaml. After a bump
+  re-verify the managed-scope semantics still hold: leaf-wise deep merge, a list
+  REPLACES the user's list, `${VAR}` expands from the process env (an unset var
+  stays literal), `save_config` strips managed leaves. The buzz copy must stay a
+  superset of the hermes copy (`scripts/prepare.sh` `check_managed_superset`).
+  New versions may change config schema → bump `OPC_CONFIG_VERSION` in both
+  entrypoints only after reading every `_migrate_to_N` in between. PyPI
+  `hermes-agent` lags the git tag: installs are editable-from-git-tag.
+- **hermes OPC source patches** (`patches/buzz/patches/hermes-*.patch`, applied
+  `--fuzz=0` to both images; upgrade-preflight probes each): maintenance cost is
+  marked per patch. `hermes-acp-memory-ingress.patch` = **HIGH** (13 files, none
+  in the upstream public plugin API, the most-churned files; 6 of 20 hunks failed
+  on the v0.23.0 → v1.0.0 port, expect more). `hermes-opc-gateway-guards.patch` =
+  **MEDIUM** (dashboard observer seam is stable; the attach-only early return sits
+  in the high-churn `ensure_gateway_runtime`). Run `tests/hermes-patches.sh`
+  (offline, applies both on the reference image and runs
+  `tests/fixtures/hermes-unit/`) before blaming anything else.
+- **hermes upstream issue #160209 (decision D3)** — upstream is moving the
+  management pages into the Webapp. On EVERY Hermes bump check whether D3 landed:
+  if yes, evaluate enabling the Webapp on the `hermes` gateway and removing the
+  standalone `hermes-dashboard` (and invariant 8's dashboard exception). Until
+  then the dashboard stays an observer (no Chat, attach-only).
 - **paperclip** — `pi_local` adapter is incompatible with omp v17; agents
   use `claude_local` + `engine:"acp"` + `agentCommand:"omp acp --yolo"`.
   Since `v2026.1023.0` agent creation runs a harness environment test
@@ -189,7 +208,7 @@ All: `tests/migrations.sh <proj>` (run automatically) + `tests/connectivity.sh`
 | Component | Data-level smoke |
 |---|---|
 | buzz | relay `/_readiness`; `frontdoor` channels list; old chat history visible; git web GUI loads; media in minio intact |
-| hermes | dashboard 200/401; API `/docs`; profiles listed; frontdoor ACP path; model/provider config intact (config.yaml regenerated — verify kanban still off); run one agent session |
+| hermes | dashboard 200/401; API `/docs`; profiles listed; frontdoor ACP path; model/provider config intact (managed scope still pins kanban off: `hermes config show` as uid 10000 in frontdoor reports kanban dispatch false); run one agent session; **`tests/hermes-patches.sh`** (offline) and **`tests/webapp.sh`** (live, disruptive: kills/restarts the frontdoor gateway); frontdoor gateway log has **connected platforms = 0** (`/api/status` `components.platforms.connected == 0`, no `platforms__buzz` lines — the upstream Buzz adapter must stay off); `tests/frontdoor-units.sh`; no unexpected cron jobs (the resident gateway's cron ticker really fires) |
 | paperclip | `/api/health`; login; agents list (hermes-gateway adapter intact); tasks readable |
 | tencentdb | core `/health`; panel login with `TENCENTDB_ADMIN_USER_KEY`; existing memories/skills/wiki visible; knowledge `/docs`; proxy `/`; one L0 write + recall via proxy; session re-bind if binding format changed |
 

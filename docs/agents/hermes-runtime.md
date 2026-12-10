@@ -32,6 +32,8 @@ uid 10000 跑 —— 所以**人**在 dashboard 上選 `agt-scientist` 然後開
 shell 讀得到那把 key。buzz wrapper 的 profile guard 擋不住這條: wrapper 尊重
 已經設好的 `BUZZ_PRIVATE_KEY`, 而 shell 裡本來就能 `cat`。
 
+**(v1.0.0 更新: 上面這條 `/chat` 路徑現在已被 `OPC_HERMES_DASHBOARD_OBSERVER=1` 關掉 —— 見下方「dashboard：觀察者」。以下是它存在時的取捨紀錄, 兩顆 volume 的掛載與其餘理由不變。)**
+
 **這是已知且接受的代價, 不是漏洞回報。** 兩個限定條件是它可以被接受的原因:
 (1) 這條路徑**由人發起**, 不是 agent 自主 —— 專家 agent 自己跑在 `hermes` 容器,
 那裡**沒有** `frontdoor-hermes`(本不變量的第一句), 所以自主執行永遠碰不到;
@@ -70,6 +72,57 @@ mise install, dashboard 先到就把模板寫進 frontdoor home, frontdoor 於�
 `Internal error`。`hermes-entrypoint.sh` 的 dashboard 分支因此在 dispatch 前等待
 (`OPC_DASHBOARD_HOME_WAIT_S`, 預設 900s, 逾時 exit 交給 restart policy, 絕不自己 seed)。
 dashboard 一看到檔案就跑 stage2 config migration, 所以 frontdoor 的 seed **必須寫到暫存檔再 rename** —— 直接 `cat >` 會先出現一個空檔, dashboard 讀到 schema 0 就把它「migrate」成只剩 `_config_version` 的檔 (實際在 rehearsal 發生過)。`tests/hermes-model-startup.py` 與 `tests/frontdoor-units.sh` 第 7 項釘住。已中招的 home: 把 `config.yaml` 移開後重啟 frontdoor。
+
+## Hermes v1.0.0：常駐參謀長 gateway、Webapp 與 managed scope
+
+設計與審查紀錄: `docs/superpowers/specs/2026-12-10-hermes-v1-upgrade-design.md`。
+
+### Managed scope：OPC 擁有、改不掉的設定
+
+OPC 必須成立的設定放上游的 managed scope: build 時 `COPY` 進 image 的 `/etc/hermes/config.yaml` (root 擁有、0444; 來源 `patches/{hermes,buzz}/managed-config.yaml`)。Hermes 每次載入都把它 deep-merge 在 home 的 `config.yaml` 之上, `save_config` 也會把這些 leaf 從使用者寫入剝掉, 所以 dashboard、migration、agent、人都無法讓別的值留下來。這取代了舊的「逐行比對 reconcile」(上面記錄過它會重複 append 整塊) 與不變量 2 的「seed 一次」。**model/provider/memory 不在這裡**, 它們跟著 `.env`, 仍由 entrypoint seed (`opc-model-seed.sh`)。
+
+- **list 是覆寫, 不是合併** (Task 6 對 v1.0.0 實測): 使用者寫 `agent.disabled_toolsets: [foo]`, 解析結果是 `[kanban]`。所以 operator **不能**在某個 home 另外加 `disabled_toolsets`; 要多關一個 toolset 就改 managed-config (兩份, 見下)。mapping 則是 per-leaf, managed 沒碰的兄弟 key 仍歸使用者。
+- **`${VAR}` 只展開 process env, 不讀 home 的 `.env`**, 而**沒定義的變數會原樣留下 `${…}` 字面值** (例如字面的 `public_url` 會直接讓 Webapp 關掉)。所以 `frontdoor-entrypoint.sh` 與 `opc-gateway-supervisor.sh` 一律把 `HERMES_WEBAPP_PUBLIC_URL`、`HERMES_DASHBOARD_BASIC_AUTH_USERNAME`、`HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH` 設成「已定義但可為空」; 空字串才是上游的「未設定」。新增 `${VAR}` 欄位時照辦。
+- **buzz 那份必須是 hermes 那份的超集 (同值)** (R10): `hermes-dashboard` 跑 hermes image, 卻編輯**frontdoor 的** home, 它的 `save_config` 會剝掉「hermes image 的 managed-config 管的 leaf」; 若 buzz 那份沒有同一個 leaf, 這個 leaf 就從 frontdoor 的檔案被剝掉, 之後再也沒人強制它 (Kanban 會被靜靜開回來)。`scripts/prepare.sh` 的 `check_managed_superset` 在兩者漂移時擋 build。frontdoor 專屬的 key (`webapp.*`、`dashboard.basic_auth`、`platforms.api_server`) 只在 buzz 那份。
+- 既有 volume 裡舊 seed 寫入的同名 key 可以留著, managed scope 在其上覆蓋。
+- 內容: 兩份共有 `platforms.buzz.enabled: false`、`security.allow_lazy_installs: false`、Kanban (`agent.disabled_toolsets: [kanban]` 與 `kanban.dispatch_in_gateway|review_dispatch|auto_decompose: false`)。frontdoor 另有 `platforms.api_server.enabled: false` (見下)、`webapp.*`、`dashboard.basic_auth.{username,password_hash}`。`dashboard.basic_auth` 的 pin 是故意的: 沒有它, home 的 `config.yaml` 自己寫一組 basic_auth 就能在 `.env` 帳密為空時打開 Webapp (`tests/frontdoor-units.sh` 第 6 項釘住)。
+
+### frontdoor 的常駐 gateway
+
+- `frontdoor-entrypoint.sh` 以 `setsid` 起 `opc-gateway-supervisor.sh`, 它跑 `hermes gateway run --external-supervisor` (經與 `hermes acp` 同一支 `/usr/local/libexec/hermes` wrapper, uid 10000 + nixagents 群組), 永遠不用 `--replace`。上游的外部監督契約: exit **75** 立即重啟; exit **78** (config 致命錯誤) 停住並印 FATAL, 容器不退; 其他退出以 1, 2, 4 … 30 秒退避。log: `$HERMES_HOME/logs/gateway-supervisor.log` (frontdoor home; 超過 5 MiB 只在兩次 child 之間輪替), 狀態行同時進 `docker compose logs frontdoor`。**容器停止時沒有 graceful drain** (tini + setsid, 直接 TERM)。
+- **只有監督者能起這個 gateway。** `hermes acp` 由 `opc-hermes-acp.sh` 僅在 `$1 = acp` 時設 `OPC_HERMES_GATEWAY_ATTACH_ONLY=1` (R5; 監督者走同一支 wrapper, 所以不能無條件 export); `patches/buzz/patches/hermes-opc-gateway-guards.patch` 讓 `ensure_gateway_runtime()` 在該旗標下只 discover。它會等 `absent` / `starting` / `draining` (R9: 含 `absent`, 否則冷開機時先到的 Buzz turn 會在監督者的 gateway 還沒拿到 lock 之前就失敗), 最多 `DEFAULT_ENSURE_TIMEOUT` (約 60 秒), 其他 verdict 立即回傳, 不 spawn、不停別的 owner。
+- **gateway 的環境就是每個 turn 的環境**, 所以監督者清掉: `BUZZ_PRIVATE_KEY`/`BUZZ_RELAY_URL`/`NOSTR_PRIVATE_KEY` (它們會喚醒上游內建 Buzz adapter, 見下方事件; 參謀長的 buzz CLI 本來就讀 `$HERMES_HOME/.agent.nsec`)、明文 dashboard 密碼、attach-only 旗標、所有 `GIT_CONFIG_*`; 補上 buzz-acp 原本給 harness 的靜態 env (`BUZZ_OUTPUT_FORMAT=agent`、`HERMES_ACP_SKIP_CONFIGURED_MCP=1`、`GIT_TERMINAL_PROMPT=0`、`BUZZ_GIT_IDENTITY=agent`) 與 `HERMES_DISABLE_LAZY_INSTALLS=1` (v1.0 的 default plugin 否則會在執行期從 GitHub clone)。
+- **agent git 身分是檔案, 不是 env**: 以前 `hermes acp` 內的 turn 由 buzz-acp 注入 `GIT_CONFIG_*`; 現在 turn 跑在監督者起的 gateway 裡, buzz-acp 碰不到, 所以 `opc-agent-gitconfig.sh` 每次開機依 `.agent.nsec` 原子重寫 `$HERMES_HOME/.opc/git/config` (0600) 與 `.opc/git/.nostr-key` (0600, hex 無換行), `GIT_CONFIG_GLOBAL` 指向前者。檔案以 `[include]` **先**引入既有 global (gh 憑證、GitHub URL rewrite; R7), 再寫 agent 的 author/committer、nostr 簽章與 relay 驗證 helper (後者勝, 與以前 env 蓋過 global 的優先序相同)。entries 對齊 buzz-acp `git.rs`, `tests/frontdoor-units.sh` 以 `tests/fixtures/frontdoor-agent-git-golden.json` 比對 —— buzz 升版若改了 `git.rs`, 這個 gate 會紅。
+- **參謀長的 gateway 不跑 `api_server`** (managed scope 釘 `platforms.api_server.enabled: false`; 專家的 api_server 在 `hermes` 服務上)。原因不明顯: frontdoor home 的 `.env` 仍帶 `API_SERVER_KEY`, 因為 hermes-dashboard 在同一個 home 上跑 hermes image, 上游 `docker/stage2-hook.sh` 會替每個開機的 home 生一把; 「有可用 key」本身就會啟用 listener, 只有 config 明寫 `enabled: false` 才擋得住。
+- **cron ticker 會觸發。** 常駐 gateway 跑 Hermes 的 cron ticker, 上游沒有關閉它的 key。參謀長用 cronjob tool 建的工作, 從 v1.0.0 起會**真的觸發** (升版前 gateway 是 `hermes acp` 臨時拉起、閒置即退, 不是常駐)。升版當下要確認沒有不該跑的排程 (`hermes cron` 子命令); cron turn 不經 Webapp 蓋章, 不寫記憶。
+- Webapp 網頁 bundle 在 frontdoor Dockerfile 內建好 (`HERMES_WEBAPP_DIST=/opt/hermes-webapp`, 上游的 packaged-bundle 介面: 原樣提供, 執行期不重建也不標記 stale)。spec §3 原寫「`additional_contexts` 從 hermes image 的 `webapp_build` stage COPY」, 但 hermes image 本身 `FROM` frontdoor 的 buzz-cli, 反向 COPY 會形成 build cycle (R11), 所以 frontdoor 自己重建一份。
+
+### Webapp (手機備援通道) 與威脅模型
+
+- managed scope: `webapp: {enabled: true, host: 0.0.0.0, port: 9120, public_url: "${HERMES_WEBAPP_PUBLIC_URL}"}`。容器內 bind `0.0.0.0` 是 docker port forwarding 需要; 對外範圍由 compose 的發佈決定: `buzz` service (frontdoor 共用它的 netns) 只發佈 `127.0.0.1:${HERMES_WEBAPP_PORT:-9120}:9120`, 再由 host 的 `tailscale serve` 提供 tailnet HTTPS (指令見 SETUP.md「Phone backup channel」)。**不用 tailnet IP bind**: 開機時 tailnet 位址還沒出現, bind 失敗而 dockerd 不重試 (compose 已有同一條教訓的註解)。
+- 登入沿用 dashboard 的同一組帳密, 但以 **hash** 交給 gateway: `HERMES_DASHBOARD_PASSWORD` 在 `frontdoor-entrypoint.sh` 很前面就用上游 `hash_password` 算成 `HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH`, 隨後 `unset` 明文。**只支援 `HERMES_DASHBOARD_PASSWORD`**: 上游的 `HERMES_DASHBOARD_BASIC_AUTH_PASSWORD` 在那裡只會被 unset、不會被 hash。**刻意不設 `HERMES_DASHBOARD_BASIC_AUTH_SECRET`**: 與 gateway 同 uid 的 agent 讀得到 secret 就能偽造 session; 代價是 gateway 每次重啟後手機要重新登入。
+- **fail closed 但不綁 Buzz**: frontdoor 的帳密在 compose 裡**沒有** `:?`。缺帳密時 hash 與 username 為空, 上游的 basic provider 不註冊, Webapp listener 因沒有登入方式而不起, gateway 退回私有 loopback listener (`webapp_status` unavailable), Buzz 照常。(`hermes-dashboard` 自己仍有 `:?`, 與升版前行為相同, 所以 compose 整體設定仍要求 `.env` 有帳密。) 帳密齊全但 `HERMES_WEBAPP_PUBLIC_URL` 為空時 (R12): Webapp 仍帶登入、只在 loopback 發佈的 port 上服務, 即「沒有 `tailscale serve` 就只有 host 本機能用」。
+- **威脅模型: 登入防的是 tailnet 上的其他人, 防不了參謀長本身。** 參謀長 (agent) 與 gateway 同為 uid 10000, 讀得到 `webapp/session-token` 與 gateway 的 env; 被 prompt injection 的參謀長若想冒用登入, 它本來就擁有比 Webapp 更大的權限 (terminal、git、Paperclip key)。兩個已知殘留: (1) 明文密碼仍在 frontdoor 容器的 `Config.Env` (compose 傳進來的), `docker compose exec -u 10000 frontdoor` 的 process tree 看得到; gateway 本身的 environ 是乾淨的, `tests/webapp.sh` 第 7 項以**值**而非變數名檢查; (2) 同機 root 本來就能讀一切。不要把 Webapp 登入當成對 agent 的隔離。
+- **記憶**: Webapp 的 turn 由 gateway 在已驗證的 `/api/ws` 連線上蓋 `_meta.opc.memoryEvents` (只認 `provider == "basic"`; 契約與信任名單見 `docs/agents/buzz-and-memory.md`)。session-token 的 turn 照常回答但**不會**進 L0 (`tests/webapp.sh` 第 12 項)。
+
+### 潛伏的 Buzz adapter (2026-10-26 → 12-05)
+
+上游內建 Buzz 平台 plugin (`plugins/platforms/buzz/`, v0.23.0 就有): 只要環境裡有 `BUZZ_RELAY_URL` 與私鑰, `adapter.py::_env_enablement` → `gateway/config_env.py::_enable_plugin_platform` 就自動啟用, 除非 YAML 明寫 `enabled: false`。frontdoor 的 gateway 由 `hermes acp` 啟動, 繼承了 buzz-acp 給的環境, 所以**從 2026-10-26 起** frontdoor gateway 的 log 就有 `platforms__buzz.adapter: Buzz: connected … as hermes, watching 4 channel(s)`, 最後一次是 12-05。`state.db` 中 `source='buzz'` 的 session 是 0 筆, 所以沒有造成重複回覆, 但它繞過了 OPC 的 event gate 與記憶 meta。常駐 gateway 會讓它常態化, 因此 v1.0.0 同時做三道: managed scope `platforms.buzz.enabled: false`、gateway 環境不帶 Buzz key/relay、`tests/webapp.sh` 第 8 項 (log 沒有 `platforms__buzz`, `/api/status` 的 connected platforms == 0)。使用者的決定是升版完成前先暫停使用, 不另外 hotfix。
+
+### dashboard：觀察者, 待淘汰
+
+- `hermes-dashboard` 是**觀察者**: `OPC_HERMES_DASHBOARD_OBSERVER=1` 讓 `web_server.py` 的 `_DASHBOARD_EMBEDDED_CHAT_ENABLED` 為 False (上游刻意留的 one testable seam; `/chat`、`/api/pty`、`/api/ws`、`/api/events` 全停, SPA 的 Chat 分頁隱藏, `start_session_relay()` 回 `None`); `OPC_HERMES_GATEWAY_ATTACH_ONLY=1` 讓它只 discover 參謀長的 gateway (cron Run now、session mutation 失敗時回錯誤, 不啟動也不取代)。兩個旗標只受 env 控制 (compose), 不放 image 層級的 ENV; 只有 `=1` 才生效。我們**不動** `attach_only_reason()`, 改它會讓 dashboard 自己啟動 `HostedRoomService`。
+- 它保留的理由只剩「一次看全部 profile」與編輯 Config / Skills / Files; 上游正把管理頁移進 Webapp, **#160209 的決策 D3 仍開著**。一旦有著落, 就評估在 `hermes` gateway 也開 Webapp、拿掉 standalone dashboard, 連帶拿掉不變量 8 的 dashboard 例外。**每次 Hermes 升版都要看 #160209**。
+- dashboard 要等 frontdoor 先 seed `config.yaml`、而且從不自己 seed: 見上一節 (`OPC_DASHBOARD_HOME_WAIT_S`, 以及 frontdoor seed 必須 write-aside + rename)。
+
+### OPC 對 Hermes source 的 patch 與維護成本
+
+| patch (`patches/buzz/patches/`) | 內容 | 維護成本 |
+|---|---|---|
+| `hermes-acp-memory-ingress.patch` | 記憶入境: ACP `_meta` 搬運 (並丟掉 client 的 `opc`)、gateway 的 admission/驗證、Webapp 蓋章 | **高**: 動 13 個檔, 全不在上游 public plugin API (`hermes_cli/data/plugin_api.json` 只列 `agent.memory_provider`/`agent.memory_manager`), 碰的檔一個月內 churn 最多; v1.0.0 這次 6/20 個 hunk 失敗, 下次很可能也會。決定是先在本地處理、不提上游 issue |
+| `hermes-opc-gateway-guards.patch` | 觀察者 dashboard + attach-only | **中**: 切點 1 (`_DASHBOARD_EMBEDDED_CHAT_ENABLED`) 是穩定 seam; 切點 2 在 churn 很高的 `ensure_gateway_runtime` 開頭只加一個早退分支, 不改內部邏輯 |
+
+兩者以 `patch -p1 --fuzz=0` 套進**兩個** image, 離線 gate 是 `tests/hermes-patches.sh` (在參考 image 上套 patch 並跑 `tests/fixtures/hermes-unit/`); `scripts/upgrade-preflight.sh` 也有對應的 apply probe。
 
 ## Multiplex provider 與 profile reconcile
 

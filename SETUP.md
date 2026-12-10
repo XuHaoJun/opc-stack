@@ -153,21 +153,39 @@ through durable admissions, metadata-sensitive retry identity, and per-admission
 execution scope. Unannotated turns cannot inherit previous provenance; public
 WebSocket callers cannot supply the native-only ingress field.
 
-Dashboard and owner containers retain separate network namespaces. The
-`hermes-native-shared-home.patch` overlay publishes a private, same-UID
-`gateway.api.sock` in each served home, relaying only to that owner's local API.
-Expert homes also expose the existing owner's control handlers/ticket store
-through their own private control socket. Native ticket authentication is
-unchanged; no public port, shared network namespace, or extra home mount is added.
-`hermes-native-tui.patch` teaches Ink Chat the same transport and is applied
-before frontend bundling as well as to runtime source. All three Hermes overlays
-live under `patches/buzz/patches/` and are applied strictly to both images.
+Hermes `v1.0.0` changes how the Buzz front door runs (config `_config_version`
+57; the boot hook migrates the existing homes in place):
 
-Verify `tests/migrations.sh hermes`, `tests/connectivity.sh`,
-`tests/scientist.sh`, and `tests/memory-scope.sh`, then open dashboard Chat for
-both default and expert profiles. The scientist gate exercises real native
-ticket redemption/session mutations from the dashboard container, rejects
-unticketed connections, and checks shutdown with an attached idle relay.
+- **Resident chief gateway.** `frontdoor` now keeps one long-lived
+  `hermes gateway run --external-supervisor` under `opc-gateway-supervisor.sh`
+  (exit 75 restarts at once, 78 stops for good, anything else backs off; log:
+  `$HERMES_HOME/logs/gateway-supervisor.log` in the frontdoor home). It is the
+  only thing that starts that gateway; `hermes acp` is attach-only and waits for
+  it, so a Buzz turn arriving during a cold boot waits instead of spawning a
+  second one. There is no graceful drain on container stop. The gateway runs no
+  Buzz platform adapter and no `api_server`.
+- **Managed scope.** `/etc/hermes/config.yaml` (from
+  `patches/{hermes,buzz}/managed-config.yaml`) now pins Kanban off,
+  `platforms.buzz.enabled: false` and lazy installs off, so the dashboard or a
+  hand edit cannot change them. Old seed lines left in an existing `config.yaml`
+  are harmless; managed scope overrides them.
+- **Dashboard is an observer.** It has no Chat tab (`/chat`, `/api/pty`,
+  `/api/ws`, `/api/events` are off) and never starts or replaces a gateway
+  (`OPC_HERMES_DASHBOARD_OBSERVER=1`, `OPC_HERMES_GATEWAY_ATTACH_ONLY=1`). Use
+  the Webapp below to talk to the chief outside Buzz. The cross-container
+  `hermes-native-shared-home` / `hermes-native-tui` overlays are gone.
+- **Sign-in variable.** Only `HERMES_DASHBOARD_PASSWORD` is supported; the
+  frontdoor entrypoint hashes it and unsets the plaintext. Do not set upstream's
+  `HERMES_DASHBOARD_BASIC_AUTH_PASSWORD`/`_SECRET` yourself.
+- **Cron now fires.** The resident gateway runs Hermes's cron ticker, so any
+  job the chief created with its cronjob tool will really trigger. List them
+  before upgrading an existing machine and remove the ones you do not want.
+- **Back up first.** Config 57 is a one-way migration: back up `hermes-data`,
+  `hermes-profiles` and `frontdoor-hermes` together (the upgrade skill does it).
+
+Verify with `tests/migrations.sh hermes`, `tests/connectivity.sh`,
+`tests/scientist.sh`, `tests/memory-scope.sh` and `tests/webapp.sh` (the last two
+are disruptive: they restart or kill the frontdoor gateway).
 Both images retain the selected release/commit stamps and the gateway image's
 upstream `/opt/hermes/uv-cache` seed.
 
@@ -415,7 +433,7 @@ scripts/outdated.sh    # current pin, newest stable tag, how far behind
 | Project | URL | What you do there |
 |---|---|---|
 | **Paperclip** | http://localhost:3100 | Auto-bootstrapped by the `paperclip-bootstrap` one-shot: first admin (log in with `PAPERCLIP_ADMIN_EMAIL` / `PAPERCLIP_ADMIN_PASSWORD` from `.env`), default company, the Fullstack Engineer executor agent, and the frontdoor API key (written to the keys volume — no manual step). Then, optionally, Agents → add a **Hermes Gateway** agent: `apiBaseUrl: http://hermes:8642`, `apiKey: <HERMES_API_SERVER_KEY from .env>`. |
-| **Hermes dashboard** | http://localhost:9119 | Basic auth: `HERMES_DASHBOARD_USERNAME` / `HERMES_DASHBOARD_PASSWORD` from `.env`. Served by the `hermes-dashboard` container over the Buzz front door's hermes home — **Sessions** (Automation/All filter 才看得到 ACP session) 與 **Logs → AGENT** (live agent log, 含 `acp::thought` chain-of-thought, 由 frontdoor 的 RUST_LOG + tee 餵進 `/opt/data/logs/agent.log`)。Kanban disabled by config. 注意: 頁面右上「Restart Gateway」會啟動 shared home 上的 gateway supervisor (可能接手 agent 的 pending work), 非必要別按。 |
+| **Hermes dashboard** | http://localhost:9119 | Basic auth: `HERMES_DASHBOARD_USERNAME` / `HERMES_DASHBOARD_PASSWORD` from `.env`. Served by the `hermes-dashboard` container over the Buzz front door's hermes home — **Sessions** (Automation/All filter 才看得到 ACP session) 與 **Logs → AGENT** (live agent log, 含 `acp::thought` chain-of-thought, 由 frontdoor 的 RUST_LOG + tee 餵進 `/opt/data/logs/agent.log`)。Kanban disabled by managed scope。v1.0.0 起它是**觀察者**: 無 Chat 分頁, 且 attach-only (只 discover frontdoor 的常駐 gateway, 不啟動也不取代它)。與 frontdoor 同帳密, 頁面編輯不會動到 managed scope 的 key。 |
 | **Hermes API server** | http://localhost:8642 | OpenAI-compatible gateway (`API_SERVER_KEY`). Swagger under `/docs` if exposed. |
 | **Buzz** | http://localhost:3000 | Git repos browser (`BUZZ_SERVE_GIT_WEB_GUI`). Buzz's real surface is the **desktop app**: download Buzz Desktop, add workspace `ws://<this-machine-LAN-IP>:3000`, then ask the owner for an invite code (relay is closed by default — see below). |
 | **TencentDB panel** | http://localhost:8125 | Log in with the admin key `TENCENTDB_ADMIN_USER_KEY` from `.env` (created automatically by the one-shot init-admin container). Create Teams/Agents/Tasks, browse memory (L0–L3). |
@@ -426,6 +444,37 @@ The three execution lanes stay separate: **Fullstack Engineer** owns durable,
 end-to-end production implementation; **Prototyper** produces the smallest
 inspectable named preview artifact; **Scientist** runs disposable experiments
 that produce evidence and backlog recommendations, not production code.
+
+### Phone backup channel: the chief's Webapp
+
+The frontdoor's resident gateway serves Hermes's Webapp (container port 9120),
+so you can talk to the chief of staff from a phone when Buzz is unreachable. It
+is published on host loopback only (`127.0.0.1:${HERMES_WEBAPP_PORT:-9120}`;
+default 9120). To reach it over the tailnet over HTTPS, put `tailscale serve`
+in front of it, the same way the Buzz relay is already served:
+
+```sh
+# host，一次性；Buzz relay 已用同一套 tailscale serve
+tailscale serve --bg --https=8443 http://127.0.0.1:9120
+# .env
+HERMES_WEBAPP_PUBLIC_URL=https://<machine>.<tailnet>.ts.net:8443
+docker compose up -d frontdoor
+```
+
+Then open that URL on the phone and sign in with `HERMES_DASHBOARD_USERNAME` /
+`HERMES_DASHBOARD_PASSWORD` (the same pair as the dashboard). Notes:
+
+- Without `tailscale serve` (and `HERMES_WEBAPP_PUBLIC_URL` empty) the Webapp is
+  host-local only: with credentials set it still signs in, but only on the
+  loopback-published port.
+- Blank credentials do not break Buzz: the Webapp just stays off and the gateway
+  falls back to its private listener.
+- A gateway restart signs the phone out (no signing secret is configured on
+  purpose); sign in again.
+- The login keeps tailnet strangers out; it does not protect against the chief
+  itself (threat model in `docs/agents/hermes-runtime.md`).
+- Turns typed here are written to memory as `webapp:owner` (see the memory bullet
+  below), unlike cron or other internal turns.
 
 ### Buzz: adding users (closed relay, default)
 
@@ -485,7 +534,7 @@ pubkey can then connect; no invites needed).
   Team/Agent loadouts in the kernel meta registry automatically — the panel
   (http://localhost:8125) renders them without manual setup. Confirm
   `memory-tencentdb Gateway already running` in hermes/frontdoor logs.
-- **Frontdoor memory hardening**: passive capture is gated on protocol structure (the per-block ACP `_meta` that buzz-acp attaches — `_meta.buzz.memoryEvents`) and writer identity (`MEMORY_TRUSTED_WRITERS`, which defaults to `BUZZ_ACP_AGENT_OWNER` — no extra `.env` key needed). **Passive capture therefore does not work until you have bound an agent owner** (step 4 of "Buzz: adding users" above): that script resolves a live human account out of `buzz-db`, so on a machine nobody has signed into with Buzz Desktop yet the allowlist resolves EMPTY and every turn drops as `untrusted-writer`. It is fail-closed on purpose, and the frontdoor log carries a `capture_mode=projected with an EMPTY MEMORY_TRUSTED_WRITERS` WARNING while it lasts. Prompt **text** is never evidence — a message may render a well-formed `<buzz-event>` header and still not be captured, because nothing parses it. Anything dropped is recorded in a metadata-only ingress log, and L2/L3 recall arrives as a per-session snapshot. The pre-hardening pool is deliberately **not** migrated — with a single operator it holds only the operator's own words — but know the two consequences: recall has no session dimension, so old rows keep entering every new thread, and the L3 persona re-seeds itself from the previous one. If a second human ever writes through Buzz, re-evaluate. Deploy it with:
+- **Frontdoor memory hardening**: passive capture is gated on protocol structure (the per-block ACP `_meta` that buzz-acp attaches — `_meta.buzz.memoryEvents`) and writer identity (`MEMORY_TRUSTED_WRITERS`, entries `<channel>:<principal>` with a bare 64-hex meaning `buzz:<hex>`; it defaults to `<BUZZ_ACP_AGENT_OWNER>,webapp:owner` — no extra `.env` key needed. The Webapp turn is stamped by the gateway as `_meta.opc.memoryEvents`, channel `webapp`, principal `owner`). **Passive capture therefore does not work until you have bound an agent owner** (step 4 of "Buzz: adding users" above): that script resolves a live human account out of `buzz-db`, so on a machine nobody has signed into with Buzz Desktop yet the allowlist has no `buzz:` entry (only `webapp:owner`) and every Buzz turn drops as `untrusted-writer`. It is fail-closed on purpose, and the frontdoor log carries a `capture_mode=projected but MEMORY_TRUSTED_WRITERS has no Buzz owner` WARNING while it lasts. Prompt **text** is never evidence — a message may render a well-formed `<buzz-event>` header and still not be captured, because nothing parses it. Anything dropped is recorded in a metadata-only ingress log, and L2/L3 recall arrives as a per-session snapshot. The pre-hardening pool is deliberately **not** migrated — with a single operator it holds only the operator's own words — but know the two consequences: recall has no session dimension, so old rows keep entering every new thread, and the L3 persona re-seeds itself from the previous one. If a second human ever writes through Buzz, re-evaluate. Deploy it with:
   ```bash
   scripts/prepare.sh
   docker compose build frontdoor hermes
@@ -500,7 +549,7 @@ pubkey can then connect; no invites needed).
 
 ## GitHub integration (dev flow → paperclip ticket → omp → gh → buzz link)
 
-In Buzz (or the Hermes dashboard) tell the agent 「開發 xx」: the agent
+In Buzz (or the chief's Webapp) tell the agent 「開發 xx」: the agent
 clarifies, creates a Paperclip ticket, Paperclip's runtime invokes omp to
 develop, omp runs `gh repo create --private --push` and posts the repo link
 into the ticket, and a watcher in the frontdoor container posts the link to
