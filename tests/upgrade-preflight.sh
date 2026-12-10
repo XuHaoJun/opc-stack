@@ -189,7 +189,9 @@ write_upstream_pins "$b" "pgsty/silo:RELEASE.2026-01-01T00-00-00Z@sha256:$H64c" 
 git_tag "$b" v2.1.0
 git -C "$b" checkout -q v1.0.0
 run buzz v2.1.0
+expect_rc 0 "buzz opc newer than upstream"
 expect_no_out "Silo/mc pin drift" "buzz opc newer than upstream"
+expect_out "opc equal to or newer than Buzz upstream" "buzz opc newer than upstream"
 
 # Upstream copies disagree with each other: separate finding.
 git -C "$b" checkout -q -b silo-split v1.0.0
@@ -207,6 +209,7 @@ git_tag "$b" v2.3.0
 git -C "$b" checkout -q v1.0.0
 run buzz v2.3.0
 expect_rc 1 "buzz upstream copy missing"
+expect_out "MISSING" "buzz upstream copy missing"
 expect_out "docker-compose.harness.yml" "buzz upstream copy missing"
 
 # Upstream moved to another image: say so; devenv stays on Silo.
@@ -217,7 +220,37 @@ git -C "$b" checkout -q v1.0.0
 run buzz v3.0.0
 expect_rc 1 "buzz upstream left Silo"
 expect_out "Buzz upstream left Silo" "buzz upstream left Silo"
+expect_no_out "copies disagree" "buzz upstream left Silo"
 expect_no_out "Silo/mc pin drift" "buzz upstream left Silo"
+
+# I1: canonical still pins silo but lost its mc pin: not a silent skip.
+git -C "$b" checkout -q -b mc-dropped v1.0.0
+printf '    image: %s\n' "$SILO_OLD" > "$b/deploy/compose/compose.yml"
+git_tag "$b" v3.1.0
+git -C "$b" checkout -q v1.0.0
+run buzz v3.1.0
+expect_rc 1 "buzz canonical dropped mc pin"
+expect_out "no longer pins pgsty/mc" "buzz canonical dropped mc pin"
+
+# I2: an opc copy that is not fully pinned must not drop out silently.
+cp "$fx/docker-compose.yml" "$fx/docker-compose.yml.keep"
+sed -i "/devenv-s3:/{n;s|image: .*|image: pgsty/silo:latest|}" "$fx/docker-compose.yml"
+run buzz v1.1.0
+expect_rc 1 "opc silo copy without digest"
+expect_out "opc Silo/mc pins incomplete" "opc silo copy without digest"
+# I2: opc copies that differ among themselves (both newer than upstream).
+cp "$fx/docker-compose.yml.keep" "$fx/docker-compose.yml"
+sed -i "/devenv-s3:/{n;s|image: .*|image: pgsty/silo:RELEASE.2026-12-01T00-00-00Z@sha256:$H64d|}" "$fx/docker-compose.yml"
+run buzz v1.1.0
+expect_rc 1 "opc silo copies differ"
+expect_out "opc Silo/mc pins disagree" "buzz opc silo copies differ"
+cp "$fx/docker-compose.yml.keep" "$fx/docker-compose.yml"
+# (b) a commented-out old pin is not a pin.
+sed -i "1i # was $SILO_OLD" "$fx/docker-compose.yml"
+sed -i "/devenv-s3:/{n;s|image: .*|image: pgsty/silo:latest|}" "$fx/docker-compose.yml"
+run buzz v1.1.0
+expect_out "opc Silo/mc pins incomplete" "buzz commented pin ignored"
+cp "$fx/docker-compose.yml.keep" "$fx/docker-compose.yml"
 
 # ── hermes: _config_version drift names the exact ladder steps ───────────
 h="$fx/upstream/hermes"

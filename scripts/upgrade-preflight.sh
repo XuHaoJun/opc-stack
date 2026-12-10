@@ -228,7 +228,7 @@ buzz)
     if [ -z "$silo_t" ] && [ -z "$mc_t" ] && [ "$path" = "$canon_path" ]; then
       silo_t="$sp"; mc_t="$mp"
     elif [ "$path" != "$canon_path" ] && { [ "$sp" != "$silo_t" ] || [ "$mp" != "$mc_t" ]; }; then
-      [ -n "$silo_t$mc_t" ] && {
+      [ -n "${silo_t% }" ] && [ -n "${mc_t% }" ] && {
         finding "Buzz upstream copies disagree on the Silo/mc pin at $TAG: $path has silo=[${sp% }] mc=[${mp% }], $canon_path has silo=[${silo_t% }] mc=[${mc_t% }]"
         s3_ok=0
       }
@@ -239,9 +239,27 @@ buzz)
     printf '%s\n' "$canon_txt" | grep -E 'image:' | sed 's/^/      /'
     s3_ok=0
   fi
-  if [ "$s3_ok" = 1 ] && [ -n "$silo_t" ] && [ -n "$mc_t" ]; then
-    opc_silo="$(grep -ohE "$silo_re" docker-compose.yml 2>/dev/null | sort -u)"
-    opc_mc="$(grep -ohE "$mc_re" docker-compose.yml patches/paperclip/Dockerfile 2>/dev/null | sort -u)"
+  if [ -n "${silo_t% }" ] && [ -z "${mc_t% }" ]; then
+    finding "Buzz upstream canonical $canon_path no longer pins pgsty/mc at $TAG (silo pin present) — the client pin cannot be compared"
+    s3_ok=0
+  fi
+  # opc's own pins, comment lines stripped. Expected: 2 silo + 1 mc in
+  # docker-compose.yml (buzz-minio, devenv-s3, buzz-minio-init) and 1 mc in the
+  # paperclip Dockerfile. A copy that is not fully pinned (:latest, no digest)
+  # would otherwise silently drop out of the comparison.
+  opc_strip() { [ -f "$1" ] && grep -vE '^[[:space:]]*#' "$1" || true; }
+  opc_silo="$(opc_strip docker-compose.yml | grep -oE "$silo_re" | sort -u)"
+  n_silo="$(opc_strip docker-compose.yml | grep -oE "$silo_re" | wc -l | tr -d ' ')"
+  n_mc_c="$(opc_strip docker-compose.yml | grep -oE "$mc_re" | wc -l | tr -d ' ')"
+  n_mc_d="$(opc_strip patches/paperclip/Dockerfile | grep -oE "$mc_re" | wc -l | tr -d ' ')"
+  opc_mc="$( { opc_strip docker-compose.yml; opc_strip patches/paperclip/Dockerfile; } | grep -oE "$mc_re" | sort -u)"
+  if [ "$n_silo" != 2 ] || [ "$n_mc_c" != 1 ] || [ "$n_mc_d" != 1 ]; then
+    finding "opc Silo/mc pins incomplete: found silo=$n_silo (want 2: buzz-minio, devenv-s3), mc in docker-compose.yml=$n_mc_c (want 1), mc in patches/paperclip/Dockerfile=$n_mc_d (want 1) — a copy is unpinned or reformatted"
+  fi
+  if [ "$(printf '%s\n' "$opc_silo" | grep -c .)" -gt 1 ] || [ "$(printf '%s\n' "$opc_mc" | grep -c .)" -gt 1 ]; then
+    finding "opc Silo/mc pins disagree among themselves: silo=[$(echo $opc_silo)] mc=[$(echo $opc_mc)]"
+  fi
+  if [ "$s3_ok" = 1 ] && [ -n "${silo_t% }" ] && [ -n "${mc_t% }" ]; then
     drift=""
     for want in $silo_t $mc_t; do
       case "$want" in pgsty/silo:*) have="$opc_silo" ;; *) have="$opc_mc" ;; esac
