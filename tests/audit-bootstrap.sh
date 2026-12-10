@@ -149,7 +149,9 @@ has "devenv lease: devenv-expert-leases one-shot"     docker-compose.yml        
 has "devenv S3 durable volume" docker-compose.yml 'devenv-s3-silo-data:/data'
 has "devenv S3 root credential source" docker-compose.yml 'DEVENV_S3_ROOT_PASSWORD'
 has "devenv S3 schema producer" patches/paperclip/devenv/bootstrap.sql 'ADD COLUMN IF NOT EXISTS s3_bucket'
-has "paperclip carries pinned mc" patches/paperclip/Dockerfile 'RELEASE.2026-09-16T00-00-00Z@sha256:cfc83108'
+# Prefix only: the exact pin is owned by tests/s3-pins.sh, so a bump does not
+# turn this row red.
+has "paperclip carries pinned mc" patches/paperclip/Dockerfile 'pgsty/mc:RELEASE\.'
 has "devenv RabbitMQ durable volume" docker-compose.yml 'devenv-rabbitmq-data:/var/lib/rabbitmq'
 has "devenv RabbitMQ admin credential source" docker-compose.yml 'DEVENV_RABBITMQ_ADMIN_PASSWORD'
 has "devenv RabbitMQ schema producer" patches/paperclip/devenv/bootstrap.sql 'ADD COLUMN IF NOT EXISTS rabbitmq_vhost'

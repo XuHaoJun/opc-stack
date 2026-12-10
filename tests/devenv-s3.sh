@@ -9,9 +9,11 @@ fail() { printf 'FAIL  %s\n' "$1"; FAIL=$((FAIL + 1)); }
 check() { local label="$1"; shift; if "$@" >/dev/null 2>&1; then pass "$label"; else fail "$label"; fi; }
 
 COMPOSE_JSON="$(docker compose config --format json)"
-SILO_PIN="pgsty/silo:RELEASE.2026-09-16T00-00-00Z@sha256:635197cb9f36d01bee221d34d1c7d7960f6a95c48b0b6c01d99cd13bdae51a46"
-check "Silo image is pinned" jq -e --arg pin "$SILO_PIN" '
-  .services["devenv-s3"].image == $pin
+# The exact pin lives only in tests/s3-pins.sh (which compares it with Buzz
+# upstream); here devenv-s3 just has to share buzz-minio's Silo image.
+check "Silo image is pinned (same as buzz-minio)" jq -e '
+  .services["devenv-s3"].image == .services["buzz-minio"].image and
+  (.services["devenv-s3"].image | startswith("pgsty/silo:RELEASE."))
 ' <<<"$COMPOSE_JSON"
 check "Silo data uses a named volume" jq -e '
   any(.services["devenv-s3"].volumes[];

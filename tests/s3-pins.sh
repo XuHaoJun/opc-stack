@@ -6,12 +6,20 @@
 # pgsty/mc (canonical: upstream/buzz/deploy/compose/compose.yml), or is newer
 # with a reason comment (compose: same-line `#`; Dockerfile: a
 # `# newer than upstream: <reason>` line directly above the FROM); and
-# upstream's own 4 copies agree.
+# upstream's own 4 copies agree; opc's own silo copies agree with each other,
+# and so do its mc copies; and the Dockerfile Paperclip is actually built from
+# (the scripts/prepare.sh copy under upstream/paperclip/opc/) carries the same
+# minio-client FROM as patches/paperclip/Dockerfile.
 # "Newer" = lexical compare of the RELEASE.<timestamp> tag.
 #
-# --pull adds (e): both pins resolve on the registry. It runs with an EMPTY
-# DOCKER_CONFIG: a locally cached image (or cached credentials) can mask a
-# missing tag/digest, so a cached image cannot fail to pull. Needs network.
+# This script is the only place that knows the exact pin: other gates
+# compare copies with each other or match the repo/tag prefix only, so a pin
+# bump touches the pinned files and nothing else.
+#
+# --pull adds (e): every distinct opc S3 image resolves on the registry. It
+# runs with an EMPTY DOCKER_CONFIG: a locally cached image (or cached
+# credentials) can mask a missing tag/digest, so a cached image cannot fail
+# to pull. Needs network.
 #
 # Do not call this from scripts/prepare.sh.
 set -uo pipefail
@@ -40,6 +48,8 @@ SERVER_SERVICES=(buzz-minio devenv-s3)
 CLIENT_SERVICES=(buzz-minio-init)
 
 tag_of() { sed -E 's/.*:(RELEASE\.[0-9TZ-]+)@.*/\1/' <<<"$1"; }
+# img_of <line>: the image reference of an `image:` or `FROM` line
+img_of() { sed -E 's/^[[:space:]]*(image:|FROM)[[:space:]]+//' <<<"$1" | awk '{print $1}' | tr -d "\"'"; }
 
 # image_line <service>: the `image:` line of a compose service in docker-compose.yml
 image_line() {
@@ -52,7 +62,7 @@ image_line() {
 # same-line comment giving the reason.
 check_pin() {
   local label="$1" line="$2" canon="$3" img repo tag
-  img="$(sed -E 's/^[[:space:]]*(image:|FROM)[[:space:]]+//' <<<"$line" | awk '{print $1}' | tr -d "\"'")"
+  img="$(img_of "$line")"
   if [[ "$img" == "$canon" ]]; then pass "$label equals canonical pin"; return; fi
   repo="${img%%:*}"; tag="${img#*:}"; tag="${tag%%@*}"
   if [[ "$repo" != "${canon%%:*}" ]]; then
@@ -108,6 +118,52 @@ else
   check_pin "paperclip minio-client FROM" "${df_from}${df_reason:+ $df_reason}" "$MC_PIN"
 fi
 
+# opc's own copies, for (f) and (e). Unpinned/odd copies stay in the set, so
+# they show up as a disagreement instead of silently dropping out.
+OPC_SILO=(); OPC_MC=()
+for s in "${SERVER_SERVICES[@]}"; do OPC_SILO+=("$(img_of "$(image_line "$s")")"); done
+for s in "${CLIENT_SERVICES[@]}"; do OPC_MC+=("$(img_of "$(image_line "$s")")"); done
+OPC_MC+=("$(img_of "FROM $df_from")")
+
+# (f) opc's silo copies equal each other, and so do its mc copies — the same
+# rule as upgrade-preflight's "opc Silo/mc pins disagree among themselves".
+# (b)/(c) alone allow two copies to be newer than canonical by different
+# amounts.
+u_silo="$(printf '%s\n' "${OPC_SILO[@]}" | sort -u)"
+u_mc="$(printf '%s\n' "${OPC_MC[@]}" | sort -u)"
+if [[ $(grep -c . <<<"$u_silo") -eq 1 && $(grep -c . <<<"$u_mc") -eq 1 ]] \
+   && ! printf '%s\n' "${OPC_SILO[@]}" "${OPC_MC[@]}" | grep -qx ''; then
+  pass "opc's silo copies agree (${SERVER_SERVICES[*]}) and mc copies agree (${CLIENT_SERVICES[*]}, paperclip minio-client)"
+else
+  fail "opc S3 copies disagree among themselves: silo=[$(echo $u_silo)] mc=[$(echo $u_mc)] — bump every copy together"
+fi
+
+# (g) the Dockerfile compose builds Paperclip from is scripts/prepare.sh's
+# copy, not patches/. A pin bump without prepare.sh leaves that copy on the
+# old mc and `docker compose up --build paperclip` silently keeps it, while
+# every row above (which reads patches/) is green. The path is read from the
+# resolved compose config so a moved build context cannot leave this row
+# checking a file nobody builds. An absent copy passes with a note: nothing
+# stale can be built from a file that does not exist (the build itself fails
+# until prepare.sh creates it); a present copy must match exactly.
+BUILT_DF=""
+if cfg_json="$(docker compose config --format json 2>/dev/null)"; then
+  BUILT_DF="$(jq -r '.services.paperclip.build | if . == null then empty
+    else (.context + "/" + (.dockerfile // "Dockerfile")) end' <<<"$cfg_json" 2>/dev/null)"
+fi
+[[ -n "$BUILT_DF" ]] || BUILT_DF="$PWD/upstream/paperclip/opc/Dockerfile"
+BUILT_DF="${BUILT_DF#"$PWD"/}"
+if [[ ! -f "$BUILT_DF" ]]; then
+  pass "paperclip build copy $BUILT_DF absent (nothing stale to build; scripts/prepare.sh creates it)"
+else
+  built_from="$(grep -E '^FROM .* AS minio-client' "$BUILT_DF" | sed -E 's/^FROM //')"
+  if [[ -n "$built_from" && "$built_from" == "$df_from" ]]; then
+    pass "paperclip build copy $BUILT_DF carries the same minio-client FROM as $DF"
+  else
+    fail "paperclip build copy $BUILT_DF minio-client FROM is '${built_from:-<missing>}', $DF has '$df_from' — run scripts/prepare.sh (then rebuild paperclip)"
+  fi
+fi
+
 # (d) upstream's 4 copies agree
 UP=(upstream/buzz/docker-compose.yml upstream/buzz/docker-compose.harness.yml
     upstream/buzz/deploy/compose/compose.yml upstream/buzz/deploy/charts/buzz/values.yaml)
@@ -120,11 +176,13 @@ done
 if (( ok )); then pass "upstream's 4 copies agree on Silo and mc pins"
 else fail "upstream's 4 copies agree on Silo and mc pins"; fi
 
-# (e) registry resolves both pins, with no cached credentials
+# (e) registry resolves every distinct opc S3 image (what opc actually pulls,
+# which may be newer than canonical), with no cached credentials
 if (( PULL )); then
   cfg=""
   trap '[[ -n "$cfg" && -d "$cfg" ]] && { find "$cfg" -mindepth 1 -delete; rmdir "$cfg"; }' EXIT INT TERM
-  for pin in "$SILO_PIN" "$MC_PIN"; do
+  mapfile -t OPC_IMAGES < <(printf '%s\n' "${OPC_SILO[@]}" "${OPC_MC[@]}" | grep . | sort -u)
+  for pin in "${OPC_IMAGES[@]}"; do
     cfg="$(mktemp -d)"
     if DOCKER_CONFIG="$cfg" docker buildx imagetools inspect "$pin" >/dev/null 2>&1; then
       pass "registry resolves $pin"
