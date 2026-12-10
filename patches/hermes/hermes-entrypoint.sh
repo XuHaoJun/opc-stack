@@ -488,6 +488,28 @@ YAML
         echo "[hermes] seeded $_ph/config.yaml"
     fi
 
+    # Schema migration for the profile's config.yaml. Upstream migrates only
+    # $HERMES_HOME/config.yaml at container boot (stage2-hook →
+    # docker_config_migrate.py); a profile's file is migrated once, when the
+    # profile is CREATED (hermes_cli/profiles_config.py), never again. So an
+    # existing expert profile stayed at the schema it was seeded with across
+    # every upgrade — tests/migrations.sh now asserts it reached upstream's
+    # default. Same script, scoped to the profile by HERMES_HOME, as the
+    # runtime uid like upstream runs it (it writes config.yaml, .env and their
+    # backups, so the profile is handed over first). Before the model follow
+    # and the api_server reconcile below, so a migration step cannot undo them
+    # for this boot. Failure degrades the expert, it does not stop the gateway.
+    chown -R "${HERMES_UID:-10000}:${HERMES_GID:-10000}" "$_ph" 2>/dev/null || true
+    if ! _mig_out="$(HERMES_HOME="$_ph" /command/s6-setuidgid hermes /opt/hermes/.venv/bin/python \
+            /opt/hermes/scripts/docker_config_migrate.py 2>&1)"; then
+        echo "[hermes] WARNING $_p: config.yaml schema migration failed — output follows" >&2
+        printf '%s\n' "$_mig_out" | sed 's/^/[hermes]   /' >&2
+        _degraded="$_degraded config-migration"
+    elif [ -n "$_mig_out" ]; then
+        printf '%s\n' "$_mig_out" | sed "s/^/[hermes] $_p: /"
+    fi
+    unset _mig_out
+
     # Same discipline as the default home above: follow .env while the field
     # still holds the value OPC wrote, never over operator/dashboard edits.
     if [ "$_stack_ready" = 1 ]; then

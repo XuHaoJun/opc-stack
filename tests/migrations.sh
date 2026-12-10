@@ -114,14 +114,17 @@ gate_paperclip() {
 }
 
 # ── hermes ──────────────────────────────────────────────────────────────
-# Three separate things go wrong here and none of them surface at runtime:
+# Five separate things go wrong here and none of them surface at runtime:
 #   1. our seeded _config_version drifting below upstream's default, so every
 #      clean install silently runs an unreviewed ladder over our own template;
 #   2. a config.yaml stamped below the support floor (12), where hermes refuses
 #      to migrate and says so only in a boot line nobody reads;
 #   3. reconcile appending a SECOND `platforms:` block, whose symptom is a
 #      profile starting zero secondary adapters — with a warning that mentions
-#      only api_server.
+#      only api_server;
+#   4. a home left at the previous config / state.db schema (the one-way
+#      upgrade did not happen there);
+#   5. managed scope not in effect (kanban, lazy installs, the Buzz platform).
 gate_hermes() {
   section "hermes"
   local upstream_ver literal
@@ -158,6 +161,121 @@ gate_hermes() {
     fi
   done
 
+  # ── 4. the one-way upgrade actually happened, in every home ────────────
+  # A home that still carries the previous schema is what an upgrade looks
+  # like when a migration silently did not run: the containers are green, and
+  # the next downgrade/restore decision is made on a wrong belief. So every
+  # home's config.yaml must sit at upstream's DEFAULT_CONFIG _config_version and
+  # every existing state.db at upstream's SCHEMA_VERSION, both read from the
+  # RUNNING image (not from upstream/ on the host), as uid 10000, with sqlite
+  # opened read-only (`mode=ro`): the gate writes nothing.
+  #
+  # upgrade.sh runs this right after `up --force-recreate`, while the homes are
+  # still being migrated, by the processes that own them:
+  #   - hermes /opt/data/config.yaml: stage2-hook (docker_config_migrate.py)
+  #   - hermes profiles/*/config.yaml: hermes-entrypoint.sh (same script,
+  #     HERMES_HOME=<profile>; upstream never migrates an existing profile)
+  #   - frontdoor /opt/data/config.yaml: hermes-dashboard's stage2-hook (it
+  #     runs the hermes image on the frontdoor home; the frontdoor seeds only)
+  #   - every state.db: the first process that opens it (the gateway at start;
+  #     the dashboard for the frontdoor home)
+  # so the probe is polled until it holds, bounded by OPC_MIGRATION_WAIT_S
+  # (default 300 s). A state.db that does not exist yet (a profile nobody has
+  # talked to on a fresh install) is reported, not failed.
+  local probe
+  probe="$(cat <<'PY'
+import glob, os, re, sqlite3, sys
+from hermes_cli.config_defaults import DEFAULT_CONFIG
+from persistence.sqlite._schema_ddl import SCHEMA_VERSION
+want_cfg = int(DEFAULT_CONFIG["_config_version"])
+bad = 0
+for home in sys.argv[1:]:
+    for h in sorted(glob.glob(home)):
+        if not os.path.isfile(os.path.join(h, "config.yaml")):
+            continue
+        text = open(os.path.join(h, "config.yaml"), encoding="utf-8").read()
+        m = re.search(r"^_config_version:[ \t]*([0-9]+)", text, re.M)
+        cfg = int(m.group(1)) if m else None
+        db_path = os.path.join(h, "state.db")
+        if os.path.isfile(db_path):
+            try:
+                con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+                try:
+                    row = con.execute("SELECT version FROM schema_version LIMIT 1").fetchone()
+                finally:
+                    con.close()
+                db = int(row[0]) if row else None
+            except sqlite3.Error as exc:
+                db = f"unreadable ({exc})"
+        else:
+            db = "absent"
+        ok = cfg == want_cfg and db in ("absent", SCHEMA_VERSION)
+        bad += not ok
+        print(f"{'ok ' if ok else 'BAD'} {h}: _config_version={cfg} (want {want_cfg}), "
+              f"state.db schema_version={db} (want {SCHEMA_VERSION})")
+sys.exit(1 if bad else 0)
+PY
+)"
+  # check_homes_migrated <service> <python> <home glob>...
+  check_homes_migrated() {
+    local svc="$1" py="$2" out rc deadline
+    shift 2
+    if [ -z "$(docker compose ps -q "$svc" 2>/dev/null)" ]; then
+      fail "$svc is not running: cannot check that its homes migrated"
+      return
+    fi
+    deadline=$(( $(date +%s) + ${OPC_MIGRATION_WAIT_S:-300} ))
+    while :; do
+      out="$(docker compose exec -T -u 10000 -e HERMES_HOME=/opt/data "$svc" "$py" -c "$probe" "$@" 2>&1)"
+      rc=$?
+      [ "$rc" = 0 ] && break
+      [ "$(date +%s)" -ge "$deadline" ] && break
+      sleep 5
+    done
+    if [ "$rc" = 0 ]; then
+      pass "$svc homes at upstream's config/state.db schema"
+    else
+      fail "$svc homes did not reach upstream's config/state.db schema within ${OPC_MIGRATION_WAIT_S:-300}s:"
+    fi
+    printf '%s\n' "$out" | sed 's/^/      /'
+  }
+  check_homes_migrated hermes /opt/hermes/.venv/bin/python '/opt/data' '/opt/data/profiles/*'
+  check_homes_migrated frontdoor /opt/hermes-src/.venv/bin/python '/opt/data'
+
+  # ── 5. managed scope is in effect, in both images ──────────────────────
+  # Since v1.0.0 kanban-off, lazy-installs-off and buzz-platform-off are
+  # managed scope (/etc/hermes/config.yaml, baked from
+  # patches/{hermes,buzz}/managed-config.yaml), not seeded lines: save_config
+  # strips managed leaves from the home's file, so check the EFFECTIVE config.
+  local managed
+  managed="$(cat <<'PY'
+from hermes_cli.config import load_config
+c = load_config()
+problems = []
+if "kanban" not in (c.get("agent", {}).get("disabled_toolsets") or []):
+    problems.append(f"agent.disabled_toolsets={c.get('agent', {}).get('disabled_toolsets')!r}")
+if c.get("kanban", {}).get("dispatch_in_gateway") is not False:
+    problems.append(f"kanban.dispatch_in_gateway={c.get('kanban', {}).get('dispatch_in_gateway')!r}")
+if c.get("security", {}).get("allow_lazy_installs") is not False:
+    problems.append(f"security.allow_lazy_installs={c.get('security', {}).get('allow_lazy_installs')!r}")
+buzz = (c.get("platforms", {}) or {}).get("buzz", {}) or {}
+if buzz.get("enabled") is not False:
+    problems.append(f"platforms.buzz.enabled={buzz.get('enabled')!r}")
+if problems:
+    raise SystemExit("effective config: " + "; ".join(problems))
+PY
+)"
+  local svc_py out
+  for svc_py in hermes:/opt/hermes/.venv/bin/python frontdoor:/opt/hermes-src/.venv/bin/python; do
+    svc="${svc_py%%:*}"
+    if out="$(docker compose exec -T -u 10000 -e HERMES_HOME=/opt/data "$svc" "${svc_py#*:}" -c "$managed" 2>&1)"; then
+      pass "$svc effective config: kanban off, lazy installs off, Buzz platform off (managed scope)"
+    else
+      fail "$svc effective config breaks managed scope — invariant 2 (check /etc/hermes/config.yaml):"
+      printf '%s\n' "$out" | tail -5 | sed 's/^/      /'
+    fi
+  done
+
   # The two things we own in those files, that a migration or a dashboard edit
   # can remove without any runtime symptom.
   #
@@ -173,19 +291,6 @@ gate_hermes() {
     done
     return 1
   }
-  # Since v1.0.0 kanban-off is managed scope (/etc/hermes/config.yaml, baked
-  # from patches/hermes/managed-config.yaml), not a seeded line: save_config
-  # strips managed leaves from the home's file, so grep the EFFECTIVE config.
-  if dexec -u 10000 hermes /opt/hermes/.venv/bin/python -c '
-from hermes_cli.config import load_config
-c = load_config()
-assert "kanban" in (c.get("agent", {}).get("disabled_toolsets") or []), c.get("agent")
-assert c.get("kanban", {}).get("dispatch_in_gateway") is False, c.get("kanban")
-' >/dev/null; then
-    pass "hermes effective config disables kanban (Paperclip stays the only work plane)"
-  else
-    fail "hermes effective config no longer disables the kanban toolset — invariant 2 broken (check /etc/hermes/config.yaml)"
-  fi
   if wait_for_config_grep frontdoor system_prompt; then
     pass "frontdoor system_prompt present"
   else
