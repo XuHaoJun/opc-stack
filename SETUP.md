@@ -1327,9 +1327,11 @@ docker compose up -d --force-recreate buzz-minio buzz-minio-init devenv-s3
 docker compose up -d        # everything the backup stopped, plus the new paperclip
 ```
 
-**4. Verify.** All three gates green, the media manifest unchanged (key, size,
-etag), and the bucket still `private`. Then upload and download one file
-through Buzz.
+**4. Verify.** All three gates green, every old media entry still present
+and unchanged (key, size, etag), and the bucket still `private`. New keys are
+expected: the relay writes fresh `probe/` and `packs/` objects when it
+restarts, so a plain `diff` would report a false change. Then upload and
+download one file through Buzz.
 
 ```bash
 tests/s3-pins.sh --pull
@@ -1342,7 +1344,7 @@ docker run --rm --network "container:$(docker compose ps -q buzz-minio)" \
     mc ls --recursive --json "new/$B" > /bk/buzz-media.after.json &&
     mc anonymous get "new/$B"'                    # expect: private
 for f in before after; do jq -r '[.key,.size,.etag]|@tsv' "$BK/buzz-media.$f.json" | sort > "$BK/buzz-media.$f.tsv"; done
-diff "$BK/buzz-media.before.tsv" "$BK/buzz-media.after.tsv" && echo "media manifest unchanged"
+comm -23 "$BK/buzz-media.before.tsv" "$BK/buzz-media.after.tsv"   # must print nothing: no old entry missing or changed
 ```
 
 **5. Remove the old devenv volume** — only after step 4 is green, and only

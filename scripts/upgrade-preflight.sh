@@ -274,10 +274,11 @@ buzz)
     done
     if [ -n "$drift" ]; then
       finding "Silo/mc pin drift: opc is older than Buzz upstream at $TAG:$drift"
+      note "      after OPC_UPGRADE_ACK_FINDINGS=1 scripts/upgrade.sh buzz $TAG (this finding is expected; ACK it):"
       note "      1. back up the buzz-miniodata volume"
       note "      2. bump the pins in docker-compose.yml (buzz-minio, buzz-minio-init, devenv-s3) and patches/paperclip/Dockerfile"
       note "      3. docker compose up -d --force-recreate buzz-minio buzz-minio-init devenv-s3"
-      note "      4. rebuild paperclip (docker compose up -d --build paperclip), then docker compose up -d (resumes what the backup stopped)"
+      note "      4. scripts/prepare.sh && docker compose up -d --build paperclip, then docker compose up -d (paperclip builds from prepare.sh's copy; the last up resumes what the backup stopped)"
       note "      5. run tests/s3-pins.sh --pull, tests/devenv-s3.sh, and a Buzz media upload/download check"
       note "      6. read the mc release notes; from 20261112 onward policy JSON is decoded strictly"
     else
