@@ -361,13 +361,20 @@ else
 fi
 
 echo "── 8 no messaging platform ──"
-BUZZLOG="$(docker compose exec -T frontdoor sh -c "cd $HH/logs && grep -l platforms__buzz *.log 2>/dev/null" 2>/dev/null | tr '\n' ' ' || true)"
+# Only lines since the current gateway started count: after an in-place upgrade the logs still hold earlier-era lines. Cutoff = last supervisor "starting:" (UTC).
+CUT8="$(docker compose exec -T frontdoor sh -c "grep -o '^\[gateway-supervisor\] [0-9T:-]*Z starting:' $HH/logs/gateway-supervisor.log | tail -1 | awk '{print \$2}' | sed -e 's/T/ /' -e 's/Z\$//'" 2>/dev/null | tr -d '\r' || true)"
+BUZZLOG=""; CUTOK=0
+if printf '%s' "$CUT8" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$'; then
+  CUTOK=1
+  BUZZLOG="$(docker compose exec -T frontdoor sh -c "cd $HH/logs && awk -v c='$CUT8' 'index(\$0, \"platforms__buzz\") && substr(\$0,1,19) >= c {print FILENAME; nextfile}' *.log 2>/dev/null" 2>/dev/null | tr '\n' ' ' || true)"
+fi
+echo "  cutoff (current gateway start, UTC): ${CUT8:-unknown}"
 GWLOG8="$(docker compose exec -T frontdoor sh -c "wc -c < $HH/logs/gateway-supervisor.log" 2>/dev/null | tr -d ' \r\n' || true)"
 CONNECTED="$(api_status 's["components"]["platforms"]["connected"]')"
-if [ -z "$BUZZLOG" ] && [ -n "$GWLOG8" ] && [ "$GWLOG8" -gt 0 ] && [ "$CONNECTED" = 0 ]; then
+if [ "$CUTOK" = 1 ] && [ -z "$BUZZLOG" ] && [ -n "$GWLOG8" ] && [ "$GWLOG8" -gt 0 ] && [ "$CONNECTED" = 0 ]; then
   pass "no platforms__buzz in the gateway logs; /api/status components.platforms.connected == 0"
 else
-  fail "no platforms__buzz in the gateway logs (in: ${BUZZLOG:-none}); connected platforms == 0 (got: $CONNECTED)"
+  fail "no platforms__buzz in the gateway logs since start (cutoff: ${CUT8:-undetermined}; in: ${BUZZLOG:-none}); connected platforms == 0 (got: $CONNECTED)"
 fi
 
 echo "── 9 loopback only ──"
