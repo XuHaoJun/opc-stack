@@ -90,6 +90,36 @@ pub fn format_prompt(batch: &FlushBatch) -> Vec<String> {
 EOF
 printf 'fn session_prompt_blocks_with_idle_timeout() {}\n' > "$b/crates/buzz-acp/src/pool.rs"
 printf 'fn build_prompt_params() {}\n' > "$b/crates/buzz-acp/src/acp.rs"
+# ── Silo/mc pins: opc's own copies (compose + paperclip Dockerfile) and the four
+# upstream copies at the fixture tags. The preflight reads the TARGET tag with
+# `git show`, so these are plain text, not a parsed compose file.
+H64a=$(printf 'a%.0s' $(seq 1 64)); H64b=$(printf 'b%.0s' $(seq 1 64))
+H64c=$(printf 'c%.0s' $(seq 1 64)); H64d=$(printf 'd%.0s' $(seq 1 64))
+SILO_OLD="pgsty/silo:RELEASE.2026-09-16T00-00-00Z@sha256:$H64a"
+MC_OLD="pgsty/mc:RELEASE.2026-09-16T00-00-00Z@sha256:$H64b"
+SILO_NEW="pgsty/silo:RELEASE.2026-11-12T00-00-00Z@sha256:$H64c"
+MC_NEW="pgsty/mc:RELEASE.2026-11-12T00-00-00Z@sha256:$H64d"
+cat > "$fx/docker-compose.yml" <<EOF
+services:
+  buzz-minio:
+    image: $SILO_OLD
+  buzz-minio-init:
+    image: $MC_OLD
+  devenv-s3:
+    image: $SILO_OLD
+EOF
+mkdir -p "$fx/patches/paperclip"
+printf 'FROM %s AS minio-client\n' "$MC_OLD" > "$fx/patches/paperclip/Dockerfile"
+# write_upstream_pins <dir> <silo> <mc>: the four canonical copies, same pins.
+write_upstream_pins() {
+    mkdir -p "$1/deploy/compose" "$1/deploy/charts/buzz"
+    printf '    image: %s\n    image: %s\n' "$2" "$3" > "$1/deploy/compose/compose.yml"
+    printf '    image: %s\n    image: %s\n' "$2" "$3" > "$1/docker-compose.yml"
+    printf '    image: %s\n    image: %s\n' "$2" "$3" > "$1/docker-compose.harness.yml"
+    printf 'minio:\n  image: %s\n  mcImage: %s\n' "$2" "$3" > "$1/deploy/charts/buzz/values.yaml"
+}
+write_upstream_pins "$b" "$SILO_OLD" "$MC_OLD"
+
 git_tag "$b" v1.0.0
 printf 'CREATE TABLE b();\n' > "$b/migrations/0002_b.sql"
 git_tag "$b" v1.1.0
@@ -130,6 +160,64 @@ run buzz v1.3.0
 expect_rc 1 "buzz-acp anchor renamed"
 expect_out "anchor GONE at v1.3.0: pub fn format_prompt(" "buzz-acp anchor renamed"
 expect_out "does NOT apply" "buzz-acp anchor renamed"
+
+# Same pins at v1.1.0 (the earlier additions-only case): silent on Silo/mc.
+git -C "$b" checkout -q v1.0.0
+run buzz v1.1.0
+expect_rc 0 "buzz same Silo/mc pins"
+expect_no_out "Silo/mc pin drift" "buzz same Silo/mc pins"
+expect_no_out "Buzz upstream left Silo" "buzz same Silo/mc pins"
+
+# Upstream bumped both pins: a finding with old pin, new pin and the steps.
+git -C "$b" checkout -q -b silo-bump v1.0.0
+write_upstream_pins "$b" "$SILO_NEW" "$MC_NEW"
+git_tag "$b" v2.0.0
+git -C "$b" checkout -q v1.0.0
+run buzz v2.0.0
+expect_rc 1 "buzz Silo/mc bumped"
+expect_out "Silo/mc pin drift" "buzz Silo/mc bumped"
+expect_out "RELEASE.2026-09-16T00-00-00Z" "buzz Silo/mc bumped"
+expect_out "RELEASE.2026-11-12T00-00-00Z" "buzz Silo/mc bumped"
+expect_out "buzz-miniodata" "buzz Silo/mc bumped"
+expect_out "tests/s3-pins.sh --pull" "buzz Silo/mc bumped"
+expect_out "20261112" "buzz Silo/mc bumped"
+expect_no_out "Buzz upstream left Silo" "buzz Silo/mc bumped"
+
+# opc already NEWER than upstream is allowed: no drift.
+git -C "$b" checkout -q -b silo-older v1.0.0
+write_upstream_pins "$b" "pgsty/silo:RELEASE.2026-01-01T00-00-00Z@sha256:$H64c" "$MC_OLD"
+git_tag "$b" v2.1.0
+git -C "$b" checkout -q v1.0.0
+run buzz v2.1.0
+expect_no_out "Silo/mc pin drift" "buzz opc newer than upstream"
+
+# Upstream copies disagree with each other: separate finding.
+git -C "$b" checkout -q -b silo-split v1.0.0
+printf 'minio:\n  image: %s\n  mcImage: %s\n' "$SILO_NEW" "$MC_OLD" > "$b/deploy/charts/buzz/values.yaml"
+git_tag "$b" v2.2.0
+git -C "$b" checkout -q v1.0.0
+run buzz v2.2.0
+expect_rc 1 "buzz upstream copies disagree"
+expect_out "upstream copies disagree" "buzz upstream copies disagree"
+
+# A missing upstream copy is a finding, never a silent skip.
+git -C "$b" checkout -q -b silo-missing v1.0.0
+git -C "$b" rm -q docker-compose.harness.yml
+git_tag "$b" v2.3.0
+git -C "$b" checkout -q v1.0.0
+run buzz v2.3.0
+expect_rc 1 "buzz upstream copy missing"
+expect_out "docker-compose.harness.yml" "buzz upstream copy missing"
+
+# Upstream moved to another image: say so; devenv stays on Silo.
+git -C "$b" checkout -q -b silo-left v1.0.0
+printf '    image: rustfs/rustfs:1.0.0\n    image: %s\n' "$MC_OLD" > "$b/deploy/compose/compose.yml"
+git_tag "$b" v3.0.0
+git -C "$b" checkout -q v1.0.0
+run buzz v3.0.0
+expect_rc 1 "buzz upstream left Silo"
+expect_out "Buzz upstream left Silo" "buzz upstream left Silo"
+expect_no_out "Silo/mc pin drift" "buzz upstream left Silo"
 
 # ── hermes: _config_version drift names the exact ladder steps ───────────
 h="$fx/upstream/hermes"

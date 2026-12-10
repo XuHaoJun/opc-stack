@@ -204,6 +204,68 @@ buzz)
   else
     finding "overlay patch missing: $pf"
   fi
+
+  # Silo/mc pins. opc runs Buzz upstream's pinned pgsty/silo + pgsty/mc (buzz-minio,
+  # buzz-minio-init, devenv-s3, paperclip's minio-client stage). Read the TARGET tag
+  # with `git show` — no checkout — and compare. Policy: opc must be equal to or
+  # newer than upstream (lexical compare of the RELEASE.<ts> tag).
+  silo_re='pgsty/silo:RELEASE\.[0-9TZ-]+@sha256:[0-9a-f]{64}'
+  mc_re='pgsty/mc:RELEASE\.[0-9TZ-]+@sha256:[0-9a-f]{64}'
+  canon_path="deploy/compose/compose.yml"
+  s3_paths="$canon_path docker-compose.yml docker-compose.harness.yml deploy/charts/buzz/values.yaml"
+  s3_tag() { printf '%s' "$1" | sed -E 's/.*:(RELEASE\.[0-9TZ-]+)@.*/\1/'; }
+  s3_ok=1
+  silo_t=""; mc_t=""; canon_txt=""
+  for path in $s3_paths; do
+    if ! txt="$(git -C "$UP" show "$TAG:$path" 2>/dev/null)"; then
+      finding "Silo/mc pin source MISSING at $TAG: $path — cannot compare the pin"
+      s3_ok=0
+      continue
+    fi
+    [ "$path" = "$canon_path" ] && canon_txt="$txt"
+    sp="$(printf '%s\n' "$txt" | grep -oE "$silo_re" | sort -u | tr '\n' ' ')"
+    mp="$(printf '%s\n' "$txt" | grep -oE "$mc_re" | sort -u | tr '\n' ' ')"
+    if [ -z "$silo_t" ] && [ -z "$mc_t" ] && [ "$path" = "$canon_path" ]; then
+      silo_t="$sp"; mc_t="$mp"
+    elif [ "$path" != "$canon_path" ] && { [ "$sp" != "$silo_t" ] || [ "$mp" != "$mc_t" ]; }; then
+      [ -n "$silo_t$mc_t" ] && {
+        finding "Buzz upstream copies disagree on the Silo/mc pin at $TAG: $path has silo=[${sp% }] mc=[${mp% }], $canon_path has silo=[${silo_t% }] mc=[${mc_t% }]"
+        s3_ok=0
+      }
+    fi
+  done
+  if [ -n "$canon_txt" ] && [ -z "${silo_t% }" ]; then
+    finding "Buzz upstream left Silo at $TAG: $canon_path no longer pins pgsty/silo — devenv-s3 stays on Silo under opc's own pin; re-decide whether buzz-minio should follow upstream"
+    printf '%s\n' "$canon_txt" | grep -E 'image:' | sed 's/^/      /'
+    s3_ok=0
+  fi
+  if [ "$s3_ok" = 1 ] && [ -n "$silo_t" ] && [ -n "$mc_t" ]; then
+    opc_silo="$(grep -ohE "$silo_re" docker-compose.yml 2>/dev/null | sort -u)"
+    opc_mc="$(grep -ohE "$mc_re" docker-compose.yml patches/paperclip/Dockerfile 2>/dev/null | sort -u)"
+    drift=""
+    for want in $silo_t $mc_t; do
+      case "$want" in pgsty/silo:*) have="$opc_silo" ;; *) have="$opc_mc" ;; esac
+      [ -z "$have" ] && { drift="$drift
+      ${want%%:*}: opc has no pin, upstream $want"; continue; }
+      for h in $have; do
+        if [ "$h" != "$want" ] && ! [ "$(s3_tag "$h")" \> "$(s3_tag "$want")" ]; then
+          drift="$drift
+      opc $h -> upstream $want"
+        fi
+      done
+    done
+    if [ -n "$drift" ]; then
+      finding "Silo/mc pin drift: opc is older than Buzz upstream at $TAG:$drift"
+      note "      1. back up the buzz-miniodata volume"
+      note "      2. bump the pins in docker-compose.yml (buzz-minio, buzz-minio-init, devenv-s3) and patches/paperclip/Dockerfile"
+      note "      3. docker compose up -d --force-recreate buzz-minio buzz-minio-init devenv-s3"
+      note "      4. rebuild paperclip (docker compose up -d --build paperclip)"
+      note "      5. run tests/s3-pins.sh --pull, tests/devenv-s3.sh, and a Buzz media upload/download check"
+      note "      6. read the mc release notes; from 20261112 onward policy JSON is decoded strictly"
+    else
+      note "Silo/mc pins: opc equal to or newer than Buzz upstream at $TAG"
+    fi
+  fi
   ;;
 
 paperclip)
