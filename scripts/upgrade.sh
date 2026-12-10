@@ -47,10 +47,13 @@ fi
 # what makes them re-run, and it applies uniformly.
 declare -A SERVICES=(
   [buzz]="buzz-keys buzz buzz-bootstrap frontdoor hermes-dashboard"
-  [hermes]="frontdoor hermes hermes-dashboard"
+  [hermes]="buzz frontdoor hermes hermes-dashboard"
   [paperclip]="paperclip paperclip-bootstrap podenv"
   [tencentdb]="tencentdb-core tencentdb-bootstrap tencentdb-hub tencentdb-proxy"
 )
+# hermes recreates buzz (not rebuilt): buzz publishes the frontdoor's Webapp
+# port (frontdoor runs in buzz's network namespace), and a port change only
+# takes effect on a recreated buzz. frontdoor is recreated after it anyway.
 # Dashboard uses the Hermes image but has no build section of its own.
 # Hermes upgrades also rebuild frontdoor because its image bakes hermes-agent
 # from the tag pinned in patches/buzz/Dockerfile.
@@ -116,6 +119,8 @@ if [[ "$PROJ" == hermes ]]; then
   fi
   pin_file="patches/buzz/Dockerfile"
   [ -f "$pin_file" ] || { echo "missing frontdoor Dockerfile: $pin_file" >&2; exit 1; }
+  hermes_stamp_file="patches/hermes/Dockerfile"
+  [ -f "$hermes_stamp_file" ] || { echo "missing hermes Dockerfile: $hermes_stamp_file" >&2; exit 1; }
   old_pin="$(sed -n -E 's/.*git clone --depth 1 --branch (v[0-9]+(\.[0-9]+){2,})[[:space:]].*/\1/p' "$pin_file")"
   pin_count="$(printf '%s\n' "$old_pin" | sed '/^$/d' | wc -l)"
   [ "$pin_count" = 1 ] || {
@@ -144,6 +149,14 @@ if [[ "$PROJ" == hermes ]]; then
     echo "aligned frontdoor Hermes pin: $old_pin → $TAG"
   fi
   echo "frontdoor Hermes version stamps: $pin_ver"
+  # The hermes image builds from upstream/hermes itself (no clone line), but
+  # stamps the same three versions; its commit comes from HERMES_GIT_SHA below.
+  sed -E -i \
+    -e "s|(--base-version )[0-9][0-9.]*|\1${pin_ver}|" \
+    -e "s|(--display-version )[0-9][0-9.]*|\1${pin_ver}|" \
+    -e "s|(\"image\":\"opc/hermes\",\"version\":\")[0-9][0-9.]*|\1${pin_ver}|" \
+    "$hermes_stamp_file"
+  echo "hermes Hermes version stamps: $pin_ver"
 fi
 git add "$UP"
 echo "── re-apply patches ──"

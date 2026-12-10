@@ -41,6 +41,13 @@ cat > "$fixture/patches/buzz/Dockerfile" <<'EOF'
 RUN git clone --depth 1 --branch v2026.8.13 \
     https://github.com/NousResearch/hermes-agent.git /opt/hermes-src
 EOF
+mkdir -p "$fixture/patches/hermes"
+cat > "$fixture/patches/hermes/Dockerfile" <<'EOF'
+RUN python3 scripts/write_install_stamp.py --output /opt/hermes/install-stamp.json \
+    --commit "${HERMES_GIT_SHA}" --base-version 2026.8.13 --display-version 2026.8.13 \
+    --distance 0 --source opc --distribution docker --update-mechanism external
+RUN python3 -c 'marker.write_text(json.dumps({"schema":1,"deployment_kind":"image","manager":"docker","image":"opc/hermes","version":"2026.8.13","revision":stamp["commit"]}) + "\n")'
+EOF
 cat > "$fixture/bin/git" <<'SH'
 #!/bin/sh
 printf 'git %s\n' "$*" >> "$FAKE_LOG"
@@ -65,7 +72,13 @@ FAKE_LOG="$fixture/calls" PATH="$fixture/bin:$PATH" \
     fail "upgrade script exited non-zero: $(cat "$fixture/output")"
 
 assert_called "build" "docker compose build frontdoor hermes" "$fixture/calls"
-assert_called "deploy" "docker compose up -d --force-recreate frontdoor hermes hermes-dashboard" "$fixture/calls"
+# buzz publishes the frontdoor's Webapp port (frontdoor shares its netns), so a
+# Hermes upgrade that adds or moves that port must recreate buzz too.
+assert_called "deploy" "docker compose up -d --force-recreate buzz frontdoor hermes hermes-dashboard" "$fixture/calls"
+for stamp in '--base-version 2026.8.19 --display-version 2026.8.19' '"image":"opc/hermes","version":"2026.8.19"'; do
+    grep -qF -- "$stamp" "$fixture/patches/hermes/Dockerfile" || \
+        fail "hermes Dockerfile version stamp not rewritten: $stamp ($(cat "$fixture/patches/hermes/Dockerfile"))"
+done
 assert_called "prepare" "prepare" "$fixture/calls"
 assert_called "preflight ran" "preflight hermes v2026.8.19" "$fixture/calls"
 assert_called "migration gate ran" "migration-gate hermes" "$fixture/calls"
