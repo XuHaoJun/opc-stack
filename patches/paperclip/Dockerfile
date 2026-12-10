@@ -35,8 +35,8 @@ ARG NIX_SEED_IMAGE=opc/nix-seed:local
 # in the runtime stage below consumes it.
 FROM ${NIX_SEED_IMAGE} AS nix-seed
 
-# RustFS provisioning client. This exact build is covered by tests/devenv-s3.sh.
-FROM minio/mc:RELEASE.2025-08-13T08-35-41Z@sha256:a7fe349ef4bd8521fb8497f55c6042871b2ae640607cf99d9bede5e9bdf11727 AS minio-client
+# S3 provisioning client: Buzz upstream's pinned pgsty/mc (gated by tests/s3-pins.sh).
+FROM pgsty/mc:RELEASE.2026-09-16T00-00-00Z@sha256:cfc83108c3abb371f8fb84d99c1fdc88f8c237e022409b0081fb7c0a3be634dd AS minio-client
 
 FROM node:24-trixie-slim AS base
 ARG USER_UID=1000

@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Offline pin gate for the S3 server/client images (Silo + mc).
+#
+# Proves: no minio/* image is left anywhere in compose or patches Dockerfiles;
+# every OPC S3 server/client image equals Buzz upstream's pinned pgsty/silo and
+# pgsty/mc (canonical: upstream/buzz/deploy/compose/compose.yml), or is newer
+# with a same-line comment giving the reason; and upstream's own 4 copies agree.
+# "Newer" = lexical compare of the RELEASE.<timestamp> tag.
+#
+# --pull adds (e): both pins resolve on the registry. It runs with an EMPTY
+# DOCKER_CONFIG: a locally cached image (or cached credentials) can mask a
+# missing tag/digest, so a cached image cannot fail to pull. Needs network.
+#
+# Do not call this from scripts/prepare.sh.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+
+PULL=0
+[[ "${1:-}" == "--pull" ]] && PULL=1
+
+PASS=0; FAIL=0
+pass() { printf 'PASS  %s\n' "$1"; PASS=$((PASS + 1)); }
+fail() { printf 'FAIL  %s\n' "$1"; FAIL=$((FAIL + 1)); }
+
+CANON=upstream/buzz/deploy/compose/compose.yml
+SILO_RE='pgsty/silo:RELEASE\.[0-9TZ-]+@sha256:[0-9a-f]{64}'
+MC_RE='pgsty/mc:RELEASE\.[0-9TZ-]+@sha256:[0-9a-f]{64}'
+SILO_PIN="$(grep -oE "$SILO_RE" "$CANON" 2>/dev/null | sort -u)"
+MC_PIN="$(grep -oE "$MC_RE" "$CANON" 2>/dev/null | sort -u)"
+if [[ $(wc -l <<<"$SILO_PIN") -ne 1 || -z "$SILO_PIN" || $(wc -l <<<"$MC_PIN") -ne 1 || -z "$MC_PIN" ]]; then
+  fail "canonical pins readable from $CANON"
+  echo "PASS=$PASS FAIL=$FAIL"; exit 1
+fi
+pass "canonical pins readable from $CANON"
+
+# Services checked against the server pin (Task 2 adds devenv-s3).
+SERVER_SERVICES=(buzz-minio)
+CLIENT_SERVICES=(buzz-minio-init)
+
+tag_of() { sed -E 's/.*:(RELEASE\.[0-9TZ-]+)@.*/\1/' <<<"$1"; }
+
+# image_line <service>: the `image:` line of a compose service in docker-compose.yml
+image_line() {
+  awk -v s="  $1:" '$0==s {f=1; next} f && /^  [^ #]/ {f=0} f && /^    image:/ {print; exit}' docker-compose.yml
+}
+
+# check_pin <label> <line> <canonical pin>
+check_pin() {
+  local label="$1" line="$2" canon="$3" img
+  img="$(grep -oE "(pgsty|minio)/[a-z]+:[^ \"']+" <<<"$line" | head -1)"
+  if [[ "$img" == "$canon" ]]; then pass "$label equals canonical pin"; return; fi
+  if [[ "$img" =~ ^pgsty/ ]] && [[ "$(tag_of "$img")" > "$(tag_of "$canon")" ]]; then
+    if grep -qE '#[[:space:]]*[^[:space:]]+' <<<"$line"; then
+      pass "$label is newer than canonical with a reason comment"
+    else
+      fail "$label is newer than canonical but has no same-line reason comment: $line"
+    fi
+    return
+  fi
+  fail "$label is '${img:-<missing>}', want $canon (or newer with a comment)"
+}
+
+# (a) no minio/ images
+bad=$(
+  { docker compose config --images 2>/dev/null
+    grep -rhE '^[[:space:]]*FROM[[:space:]]' --include=Dockerfile patches 2>/dev/null; } \
+  | grep -E '(^|[[:space:]/])(quay\.io/)?minio/' )
+if [[ -z "$bad" ]]; then pass "no minio/ image in compose or patches Dockerfiles"
+else fail "minio/ image still referenced: $(tr '\n' ' ' <<<"$bad")"; fi
+
+# (b) server pin
+for s in "${SERVER_SERVICES[@]}"; do check_pin "$s image" "$(image_line "$s")" "$SILO_PIN"; done
+
+# (c) client pin
+for s in "${CLIENT_SERVICES[@]}"; do check_pin "$s image" "$(image_line "$s")" "$MC_PIN"; done
+check_pin "paperclip minio-client FROM" \
+  "$(grep -E '^FROM .* AS minio-client' patches/paperclip/Dockerfile | sed -E 's/^FROM //')" "$MC_PIN"
+
+# (d) upstream's 4 copies agree
+UP=(upstream/buzz/docker-compose.yml upstream/buzz/docker-compose.harness.yml
+    upstream/buzz/deploy/compose/compose.yml upstream/buzz/deploy/charts/buzz/values.yaml)
+ok=1
+for f in "${UP[@]}"; do
+  s="$(grep -oE "$SILO_RE" "$f" 2>/dev/null | sort -u)"
+  m="$(grep -oE "$MC_RE" "$f" 2>/dev/null | sort -u)"
+  if [[ "$s" != "$SILO_PIN" || "$m" != "$MC_PIN" ]]; then ok=0; echo "      $f disagrees (silo='$s' mc='$m')"; fi
+done
+if (( ok )); then pass "upstream's 4 copies agree on Silo and mc pins"
+else fail "upstream's 4 copies agree on Silo and mc pins"; fi
+
+# (e) registry resolves both pins, with no cached credentials
+if (( PULL )); then
+  for pin in "$SILO_PIN" "$MC_PIN"; do
+    cfg="$(mktemp -d)"
+    if DOCKER_CONFIG="$cfg" docker buildx imagetools inspect "$pin" >/dev/null 2>&1; then
+      pass "registry resolves $pin"
+    else
+      fail "registry resolves $pin"
+    fi
+    find "$cfg" -mindepth 1 -delete; rmdir "$cfg"
+  done
+fi
+
+echo "PASS=$PASS FAIL=$FAIL"
+(( FAIL == 0 ))
