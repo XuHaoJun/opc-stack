@@ -50,5 +50,11 @@ fi
 # opc-nix volume, and --clear-groups would drop exactly that. Numeric because
 # the volume is shared across images and the kernel compares the number.
 : "${NIXAGENTS_GID:=3000}"
+# Already the runtime uid: the gateway supervisor drops privileges itself (it
+# writes into the agent's home) and starts the gateway through this wrapper;
+# setpriv --groups would fail without root, and its groups are already set.
+if [ "$(id -u)" = "$HERMES_UID" ]; then
+    exec /opt/hermes-src/.venv/bin/hermes "$@"
+fi
 exec setpriv --reuid="$HERMES_UID" --regid="$HERMES_GID" --groups "$NIXAGENTS_GID" \
     /opt/hermes-src/.venv/bin/hermes "$@"

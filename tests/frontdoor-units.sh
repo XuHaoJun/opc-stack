@@ -64,6 +64,8 @@ check_gitconfig() {
     mkdir -p /t/home
     printf '%s' '$SEC' > /t/home/.agent.nsec
     chmod 600 /t/home/.agent.nsec
+    # As in the frontdoor: the home and the key copy belong to the runtime uid.
+    chown 10000:10000 /t/home /t/home/.agent.nsec
     rm -f /t/global
     git config --file /t/global url.https://github.com/.insteadOf git@github.com:
     GIT_CONFIG_GLOBAL=/t/global /usr/local/bin/opc-agent-gitconfig.sh /t/home '$_relay' > /t/$_case.out
@@ -90,6 +92,35 @@ check_gitconfig tailnet "wss://relay.example.ts.net/" "https://relay.example.ts.
 # Second run on the same home: idempotent rewrite, localhost host → "buzz" (git.rs identity_entries).
 check_gitconfig localhost "ws://localhost:3000" "http://localhost:3000" "buzz"
 
+# Agent-planted symlinks: the home is uid 10000's, the writer is started by root.
+# `.opc/git` (then `.opc`) pointing at a root-owned directory must not get that
+# directory chmod/chowned/written: the writer replaces the link with a real dir.
+# check_symlink <case> <link path under /t/home>
+check_symlink() {
+  _case="$1" _link="$2"
+  in_image "
+    set -e
+    rm -rf /t/rootdir-$_case && mkdir /t/rootdir-$_case && chmod 0755 /t/rootdir-$_case
+    printf keep > /t/rootdir-$_case/f && chmod 0644 /t/rootdir-$_case/f
+    rm -rf /t/home/.opc && mkdir -p /t/home/.opc && chown 10000:10000 /t/home/.opc
+    ln -s /t/rootdir-$_case /t/home/$_link && chown -h 10000:10000 /t/home/$_link
+    /usr/local/bin/opc-agent-gitconfig.sh /t/home ws://localhost:3000 > /t/$_case.out 2> /t/$_case.err
+    stat -c '%a %u %g' /t/rootdir-$_case /t/rootdir-$_case/f > /t/$_case.stat
+    ls -A /t/rootdir-$_case > /t/$_case.ls
+    { [ -L /t/home/$_link ] && echo link || echo notlink; } > /t/$_case.kind
+    stat -c '%a %u' /t/home/.opc/git /t/home/.opc/git/config >> /t/$_case.kind
+  " || fail "$_case: writer failed with a symlinked $_link: $(cat "$T/$_case.err" 2>/dev/null)"
+  [ "$(cat "$T/$_case.stat")" = "$(printf '755 0 0\n644 0 0')" ] \
+    || fail "$_case: root-owned link target changed: $(tr '\n' ' ' < "$T/$_case.stat")"
+  [ "$(cat "$T/$_case.ls")" = f ] || fail "$_case: writer wrote into the link target: $(tr '\n' ' ' < "$T/$_case.ls")"
+  [ "$(cat "$T/$_case.kind")" = "$(printf 'notlink\n700 10000\n600 10000')" ] \
+    || fail "$_case: $_link not replaced by a real 0700 uid-10000 dir: $(tr '\n' ' ' < "$T/$_case.kind")"
+  grep -q "replacing symlink" "$T/$_case.err" || fail "$_case: the replaced symlink was not reported"
+  pass "$_case: symlinked $_link -> root dir: target untouched, replaced by a real dir (writer runs as uid 10000)"
+}
+check_symlink symlink-git .opc/git
+check_symlink symlink-opc .opc
+
 # ── 2 + 3. supervisor exit contract and gateway environment ──────────────────
 mkdir -p "$T/sup"
 chmod 0777 "$T/sup"
@@ -98,6 +129,7 @@ cat > "$T/fake-hermes" <<'SH'
 n=$(( $(cat /t/sup/count 2>/dev/null || echo 0) + 1 ))
 echo "$n" > /t/sup/count
 date +%s%N > /t/sup/time.$n
+echo "uid=$(id -u) groups=$(id -G)" > /t/sup/id.$n
 env > /t/sup/env.$n
 echo "$*" > /t/sup/args.$n
 echo "fake gateway run $n"
@@ -129,6 +161,20 @@ if t[2] - t[1] > 0.9:
     sys.exit(f"exit 75 → rerun after {t[2]-t[1]:.2f}s, want immediate")
 PY
 pass "supervisor: 0 backs off, 75 reruns at once, 78 stops (3 runs, FATAL logged)"
+grep -q "^uid=10000 groups=.*\b3000\b" "$T/sup/id.1" || fail "supervisor/gateway not uid 10000 + nixagents: $(cat "$T/sup/id.1")"
+pass "supervisor started as root runs (and starts the gateway) as uid 10000 + gid 3000"
+
+# The log is in the agent's home: a symlink there must not lead the supervisor to a root file.
+mkdir -p "$T/sup2" && chmod 0777 "$T/sup2"
+printf '#!/bin/sh\nexit 78\n' > "$T/fake-hermes-78" && chmod 0755 "$T/fake-hermes-78"
+in_image 'printf keep > /t/sup2/rootfile && chmod 0644 /t/sup2/rootfile && ln -s /t/sup2/rootfile /t/sup2/gateway-supervisor.log' \
+  || fail "could not stage the supervisor log symlink"
+timeout 20 docker run --rm --network none -v "$T:/t" -v "$T/fake-hermes-78:/usr/local/libexec/hermes:ro" \
+  -e HERMES_HOME=/t/home -e OPC_GATEWAY_LOG=/t/sup2/gateway-supervisor.log \
+  --entrypoint /usr/local/bin/opc-gateway-supervisor.sh "$IMG" >"$T/sup2/stdout" 2>&1 || true
+r="$(in_image 'stat -c "%a %u" /t/sup2/rootfile; cat /t/sup2/rootfile')"
+[ "$r" = "$(printf '644 0\nkeep')" ] || fail "supervisor wrote through a symlinked log into a root-owned file: $(printf '%s' "$r" | tr '\n' ' ')"
+pass "supervisor log symlinked to a root-owned file: file untouched"
 
 [ "$(cat "$T/sup/args.1")" = "gateway run --external-supervisor" ] || fail "gateway argv: $(cat "$T/sup/args.1")"
 E="$T/sup/env.1"
@@ -284,3 +330,32 @@ case "$SEED_OUT" in *visible-during-write*) fail "config.yaml is visible before 
 printf '%s\n' "$SEED_FILE" | grep -q '^  provider: memory_tencentdb$' && printf '%s\n' "$SEED_FILE" | grep -q '^  default: "unit-model"$' \
   && [ "$SEED_LEFT" = 0 ] || fail "seeded config.yaml incomplete or temp file left behind ($SEED_LEFT)"
 pass "config.yaml seed lands whole (renamed into place; never visible empty to the dashboard)"
+
+# ── 8. the root entrypoint drops agent-planted links that leave the home ─────
+# Run the entrypoint's own scrub function (host shell, no image) over a home with
+# links out (removed) and links that stay inside (kept); the targets stay intact.
+L_T="$(mktemp -d)"
+awk '/^# >>> opc_scrub_home_links$/ {on=1} on {print} /^# <<< opc_scrub_home_links$/ {exit}' \
+  patches/buzz/frontdoor-entrypoint.sh > "$L_T/scrub.sh"
+grep -q '^opc_drop_escaping_link()' "$L_T/scrub.sh" || { rm -rf "$L_T"; fail "opc_scrub_home_links not found in frontdoor-entrypoint.sh"; }
+for p in .agent.nsec config.yaml .config/gh .opc/git logs/agent.log "'.omp/agent/*'"; do
+  grep -A8 '^opc_scrub_home_links "\${HERMES_HOME' patches/buzz/frontdoor-entrypoint.sh | grep -qF -- " $p " \
+    || { rm -rf "$L_T"; fail "the entrypoint's scrub list does not cover $p"; }
+done
+H="$L_T/home" O="$L_T/outside"
+mkdir -p "$H/logs" "$H/.omp/agent" "$H/.config" "$O"
+printf secret > "$O/target"
+ln -s "$O/target" "$H/.agent.nsec"
+ln -s "$O" "$H/.config/gh"
+ln -s "$O/target" "$H/.omp/agent/models.yml"
+ln -s "$O/missing" "$H/config.yaml"
+printf mine > "$H/logs/real.log"
+ln -s "$H/logs/real.log" "$H/logs/agent.log"
+L_OUT="$(sh -c '. "$1"; opc_scrub_home_links "$2" .agent.nsec config.yaml .config .config/gh ".omp/agent/*" logs logs/agent.log' sh "$L_T/scrub.sh" "$H")"
+L_LEFT="$(cd "$H" && find . -type l | sort | tr '\n' ' ')"
+L_TGT="$(cat "$O/target")"
+rm -rf "$L_T"
+[ "$L_LEFT" = "./logs/agent.log " ] || fail "scrub left/removed the wrong links: $L_LEFT"
+[ "$L_TGT" = secret ] || fail "scrub touched a link target"
+[ "$(printf '%s\n' "$L_OUT" | grep -c WARNING)" = 4 ] || fail "scrub did not report each removed link: $L_OUT"
+pass "entrypoint link scrub: 4 links out of the home removed (incl. dangling, dir, dir/*), the in-home link kept"

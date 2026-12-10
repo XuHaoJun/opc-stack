@@ -81,6 +81,52 @@ if [ -L "$_np" ]; then
 fi
 unset _np _np_real
 
+# The same check, wider, for every path this ROOT script writes below. The
+# home is owned by uid 10000, i.e. by the agent, and a symlink it planted in the
+# last run (`.agent.nsec -> /etc/hermes/config.yaml`, `.config/gh ->
+# /usr/local/bin`) would otherwise have root write or chown the target to
+# 10000 on this boot: managed scope gone (invariant 2), or root. No uid-10000
+# process runs in this container yet, so removing the links now holds for the
+# rest of the boot; the runtime writers (gitconfig writer, gateway supervisor,
+# agent.log tee) run as uid 10000 and cannot be redirected to root's files.
+# Links that stay inside the home are left alone (harmless: the agent owns
+# both ends).
+# >>> opc_scrub_home_links
+opc_scrub_home_links() { # <home> <path relative to home>...  (a trailing /* = every entry of that dir)
+    _sh_home="$1"; shift
+    for _sh_rel in "$@"; do
+        case "$_sh_rel" in
+            */\*) _sh_dir="$_sh_home/${_sh_rel%/\*}"
+                  [ -d "$_sh_dir" ] && [ ! -L "$_sh_dir" ] || continue
+                  for _sh_p in "$_sh_dir"/* "$_sh_dir"/.[!.]* "$_sh_dir"/..?*; do
+                      [ -L "$_sh_p" ] && opc_drop_escaping_link "$_sh_home" "$_sh_p"
+                  done ;;
+            *)    [ -L "$_sh_home/$_sh_rel" ] && opc_drop_escaping_link "$_sh_home" "$_sh_home/$_sh_rel" ;;
+        esac
+    done
+    unset _sh_home _sh_rel _sh_dir _sh_p
+    return 0
+}
+opc_drop_escaping_link() { # <home> <link>
+    _dl_real="$(readlink -f "$2" 2>/dev/null || true)"
+    case "$_dl_real" in
+        "$1"/*) return 0 ;;
+    esac
+    echo "[frontdoor] WARNING: removing $2 -> ${_dl_real:-?} (a link out of the agent home; this root entrypoint writes there)"
+    rm -f "$2"
+    unset _dl_real
+}
+# <<< opc_scrub_home_links
+# Parents before children: a removed parent link makes its children vanish.
+opc_scrub_home_links "${HERMES_HOME:-/opt/data}" \
+    buzz-relay-url .agent.nsec .paperclip-api.key .opc-control.key \
+    config.yaml SOUL.md .opc-model-seed .opc-model-seed.lock \
+    .opc .opc/git '.opc/git/*' \
+    .config .config/gh '.config/gh/*' .config/git '.config/git/*' \
+    .omp .omp/agent '.omp/agent/*' \
+    .buzz-acp '.buzz-acp/*' plugins plugins/memory_tencentdb skills skills/paperclip-api \
+    logs logs/agent.log logs/gateway-supervisor.log logs/gateway-supervisor.log.1
+
 # Mise toolchains: node@lts + rust@stable + omp on the *-mise volume.
 . /usr/local/bin/opc-mise-seed.sh
 opc_mise_seed
@@ -202,6 +248,10 @@ fi
 # into a 0600 file in the home instead. It [include]s the gh config that
 # opc_gh_seed wrote above (GIT_CONFIG_GLOBAL), so GitHub credentials stay.
 # A failure costs signed commits and relay git auth, not the boot.
+# The writer drops to uid 10000 itself (it writes into the agent's tree, see
+# the link scrub above), so the home must already be writable by that uid on a
+# fresh volume; the whole-home chown further down comes too late for it.
+chown -h "${HERMES_UID:-10000}:${HERMES_GID:-10000}" "$HH" 2>/dev/null || true
 OPC_AGENT_GIT_CONFIG_GLOBAL=""
 if _opc_git="$(/usr/local/bin/opc-agent-gitconfig.sh "$HH" "$BUZZ_RELAY_URL")"; then
     OPC_AGENT_GIT_CONFIG_GLOBAL="$(printf '%s\n' "$_opc_git" | sed -n 's/^GIT_CONFIG_GLOBAL=//p')"
@@ -442,6 +492,7 @@ chown -R "${HERMES_UID:-10000}:${HERMES_GID:-10000}" "$HH" 2>/dev/null || true
 # and the environment it hands the gateway). setsid gives it its own session
 # and process group, apart from buzz-acp's pipeline; buzz-acp stays the
 # container's main process, so a parked (exit 78) gateway never stops Buzz.
+# The supervisor drops to uid 10000 (+ nixagents) itself before it opens its log.
 OPC_AGENT_GIT_CONFIG_GLOBAL="$OPC_AGENT_GIT_CONFIG_GLOBAL" \
     setsid /usr/local/bin/opc-gateway-supervisor.sh </dev/null &
 echo "[frontdoor] gateway supervisor started (log: $HH/logs/gateway-supervisor.log)"
@@ -452,5 +503,8 @@ echo "[frontdoor] gateway supervisor started (log: $HH/logs/gateway-supervisor.l
 # (/api/logs?file=agent) shows live agent activity. stdbuf -oL keeps the file
 # line-buffered. Note: this makes buzz-acp a pipeline member instead of PID 1 —
 # `docker compose stop` may hard-kill it; sessions persist per-turn in
-# state.db, so no data is lost.
-exec /usr/local/bin/buzz-acp "$@" 2>&1 | stdbuf -oL tee -a "$HH/logs/agent.log"
+# state.db, so no data is lost. The tee runs as uid 10000: it opens a file in
+# the agent's tree, and as root it would append (forever, every line) to
+# whatever logs/agent.log points at.
+exec /usr/local/bin/buzz-acp "$@" 2>&1 | setpriv --reuid="${HERMES_UID:-10000}" --regid="${HERMES_GID:-10000}" \
+    --clear-groups stdbuf -oL tee -a "$HH/logs/agent.log"

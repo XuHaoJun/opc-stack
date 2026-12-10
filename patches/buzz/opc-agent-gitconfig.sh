@@ -13,7 +13,17 @@
 # tests/fixtures/frontdoor-agent-git-golden.json so a buzz upgrade that changes
 # git.rs shows up as a failing gate.
 #
-# Layout (all owned by HERMES_UID when run as root):
+# Runs as HERMES_UID, never as root: started as root (the frontdoor
+# entrypoint), it re-executes itself under setpriv first. Everything it touches
+# is in the agent's own home (uid 10000 owns it), so a symlink the agent planted
+# there — `.opc/git -> /etc/hermes` — can only lead it to files uid 10000 may
+# write anyway; as root it would have chmod/chowned the target to 10000
+# (managed scope gone, invariant 2) or written into /usr/local/bin. A symlinked
+# `.opc` or `.opc/git` is replaced with a real directory (and said so); config
+# and keyfile are written to an O_EXCL temp file and renamed over the path,
+# which replaces a link instead of following it.
+#
+# Layout (all owned by HERMES_UID):
 #   <home>/.opc/git/            0700
 #   <home>/.opc/git/.nostr-key  0600  hex secret, no newline (git.rs write_keyfile_atomic)
 #   <home>/.opc/git/config      0600  [include] existing global FIRST, then the
@@ -36,9 +46,26 @@ nsec_file="$home/.agent.nsec"
 uid="${HERMES_UID:-10000}"
 gid="${HERMES_GID:-10000}"
 
+if [ "$(id -u)" = 0 ]; then
+    # Numeric ids: the frontdoor image has no passwd entry for 10000 (see
+    # opc-hermes-acp.sh). No supplementary groups: nothing here needs nix.
+    exec setpriv --reuid="$uid" --regid="$gid" --clear-groups "$0" "$@"
+fi
+
 [ -s "$nsec_file" ] || { echo "opc-agent-gitconfig: no agent key at $nsec_file" >&2; exit 1; }
 
 umask 077
+for _p in "$home/.opc" "$dir"; do
+    if [ -L "$_p" ]; then
+        echo "opc-agent-gitconfig: replacing symlink $_p -> $(readlink "$_p") with a directory" >&2
+        rm -f "$_p"
+    fi
+    if [ -e "$_p" ] && [ ! -d "$_p" ]; then
+        echo "opc-agent-gitconfig: $_p exists and is not a directory; refusing" >&2
+        exit 1
+    fi
+done
+unset _p
 mkdir -p "$dir"
 chmod 0700 "$dir"
 
@@ -207,9 +234,5 @@ for section, sub, var, value in entries:
     lines.append(f"\t{var} = {q(value)}")
 write_private(config, "\n".join(lines) + "\n")
 PY
-
-if [ "$(id -u)" = 0 ]; then
-    chown "$uid:$gid" "$dir" "$config" "$keyfile"
-fi
 
 echo "GIT_CONFIG_GLOBAL=$config"

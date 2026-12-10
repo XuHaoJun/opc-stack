@@ -1,7 +1,7 @@
 #!/bin/sh
 # opc-gateway-supervisor.sh — keeps the chief of staff's resident Hermes gateway up.
 #
-# Started once by frontdoor-entrypoint.sh (root, setsid, background). It is the
+# Started once by frontdoor-entrypoint.sh (setsid, background). It is the
 # ONLY thing that starts the frontdoor gateway: `hermes acp` is attach-only
 # (OPC_HERMES_GATEWAY_ATTACH_ONLY, set by the wrapper for `acp` only) and the
 # gateway never runs with --replace.
@@ -27,7 +27,20 @@
 # $OPC_GATEWAY_LOG (default <home>/logs/gateway-supervisor.log). Status lines
 # also go to stderr, i.e. `docker compose logs frontdoor`. agent.log is NOT
 # used: buzz-acp's tee already writes it.
+#
+# Runs as uid 10000 (+ gid 3000 nixagents, which the gateway needs for nix),
+# never as root: started as root, it re-executes itself under setpriv first.
+# Its log lives in the agent's home and the gateway (the agent) runs alongside
+# it, so a root supervisor would append to — or create through — whatever
+# symlink the agent left at the log path, on every restart the agent can ask
+# for. The wrapper (/usr/local/libexec/hermes) execs hermes directly when it is
+# already that uid.
 set -u
+
+if [ "$(id -u)" = 0 ]; then
+    exec setpriv --reuid="${HERMES_UID:-10000}" --regid="${HERMES_GID:-10000}" \
+        --groups "${NIXAGENTS_GID:-3000}" "$0" "$@"
+fi
 
 HH="${HERMES_HOME:-/opt/data}"
 LOG="${OPC_GATEWAY_LOG:-$HH/logs/gateway-supervisor.log}"
@@ -63,11 +76,7 @@ export HERMES_WEBAPP_PUBLIC_URL="${HERMES_WEBAPP_PUBLIC_URL:-}" \
        HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH="${HERMES_DASHBOARD_BASIC_AUTH_PASSWORD_HASH:-}"
 
 _logdir="$(dirname "$LOG")"
-if [ ! -d "$_logdir" ]; then
-    mkdir -p "$_logdir"
-    # The gateway (uid 10000) writes its own logs next to this file.
-    [ "$(id -u)" = 0 ] && chown "${HERMES_UID:-10000}:${HERMES_GID:-10000}" "$_logdir" 2>/dev/null
-fi
+[ -d "$_logdir" ] || mkdir -p "$_logdir"
 unset _logdir
 
 say() {
