@@ -102,7 +102,8 @@ check_symlink() {
     set -e
     rm -rf /t/rootdir-$_case && mkdir /t/rootdir-$_case && chmod 0755 /t/rootdir-$_case
     printf keep > /t/rootdir-$_case/f && chmod 0644 /t/rootdir-$_case/f
-    rm -rf /t/home/.opc && mkdir -p /t/home/.opc && chown 10000:10000 /t/home/.opc
+    rm -rf /t/home/.opc
+    [ $_link = .opc ] || { mkdir -p /t/home/.opc && chown 10000:10000 /t/home/.opc; }
     ln -s /t/rootdir-$_case /t/home/$_link && chown -h 10000:10000 /t/home/$_link
     /usr/local/bin/opc-agent-gitconfig.sh /t/home ws://localhost:3000 > /t/$_case.out 2> /t/$_case.err
     stat -c '%a %u %g' /t/rootdir-$_case /t/rootdir-$_case/f > /t/$_case.stat
