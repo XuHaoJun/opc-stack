@@ -45,11 +45,21 @@ image_line() {
 }
 
 # check_pin <label> <line> <canonical pin>
+# Equal to canon passes. Otherwise "newer" only counts when the image has the
+# canonical repo for this role, a RELEASE.<ts> tag, a sha256 digest, and a
+# same-line comment giving the reason.
 check_pin() {
-  local label="$1" line="$2" canon="$3" img
-  img="$(grep -oE "(pgsty|minio)/[a-z]+:[^ \"']+" <<<"$line" | head -1)"
+  local label="$1" line="$2" canon="$3" img repo tag
+  img="$(sed -E 's/^[[:space:]]*(image:|FROM)[[:space:]]+//' <<<"$line" | awk '{print $1}' | tr -d "\"'")"
   if [[ "$img" == "$canon" ]]; then pass "$label equals canonical pin"; return; fi
-  if [[ "$img" =~ ^pgsty/ ]] && [[ "$(tag_of "$img")" > "$(tag_of "$canon")" ]]; then
+  repo="${img%%:*}"; tag="${img#*:}"; tag="${tag%%@*}"
+  if [[ "$repo" != "${canon%%:*}" ]]; then
+    fail "$label repo '$repo' is not '${canon%%:*}'"; return
+  fi
+  if ! [[ "$tag" =~ ^RELEASE\.[0-9TZ-]+$ && "$img" =~ @sha256:[0-9a-f]{64}$ ]]; then
+    fail "$label is '$img': need a RELEASE.<ts> tag and @sha256 digest"; return
+  fi
+  if [[ "$(tag_of "$img")" > "$(tag_of "$canon")" ]]; then
     if grep -qE '#[[:space:]]*[^[:space:]]+' <<<"$line"; then
       pass "$label is newer than canonical with a reason comment"
     else
@@ -60,12 +70,21 @@ check_pin() {
   fail "$label is '${img:-<missing>}', want $canon (or newer with a comment)"
 }
 
-# (a) no minio/ images
+# (a) no minio/ images. Three sources; compose config failing is itself a FAIL
+# (without .env, ${X:?} aborts it and would otherwise leave this row vacuous).
+MINIO_RE='(^|[[:space:]/="'"'"'])(quay\.io/)?minio/'
+if imgs="$(docker compose config --images 2>&1)"; then
+  pass "docker compose config --images succeeds"
+else
+  fail "docker compose config --images failed (missing .env?): $(head -c 200 <<<"$imgs")"; imgs=""
+fi
 bad=$(
-  { docker compose config --images 2>/dev/null
-    grep -rhE '^[[:space:]]*FROM[[:space:]]' --include=Dockerfile patches 2>/dev/null; } \
-  | grep -E '(^|[[:space:]/])(quay\.io/)?minio/' )
-if [[ -z "$bad" ]]; then pass "no minio/ image in compose or patches Dockerfiles"
+  { printf '%s\n' "$imgs"
+    grep -hE '^[[:space:]]*image:' docker-compose.yml
+    find patches -name '*Dockerfile*' -type f -print0 2>/dev/null \
+      | xargs -0 grep -hE '^[[:space:]]*(FROM|ARG)[[:space:]]' 2>/dev/null; } \
+  | grep -E "$MINIO_RE" )
+if [[ -z "$bad" ]]; then pass "no minio/ image in compose, image: lines, or patches Dockerfiles (FROM/ARG)"
 else fail "minio/ image still referenced: $(tr '\n' ' ' <<<"$bad")"; fi
 
 # (b) server pin
@@ -90,6 +109,8 @@ else fail "upstream's 4 copies agree on Silo and mc pins"; fi
 
 # (e) registry resolves both pins, with no cached credentials
 if (( PULL )); then
+  cfg=""
+  trap '[[ -n "$cfg" && -d "$cfg" ]] && { find "$cfg" -mindepth 1 -delete; rmdir "$cfg"; }' EXIT INT TERM
   for pin in "$SILO_PIN" "$MC_PIN"; do
     cfg="$(mktemp -d)"
     if DOCKER_CONFIG="$cfg" docker buildx imagetools inspect "$pin" >/dev/null 2>&1; then
@@ -97,7 +118,7 @@ if (( PULL )); then
     else
       fail "registry resolves $pin"
     fi
-    find "$cfg" -mindepth 1 -delete; rmdir "$cfg"
+    find "$cfg" -mindepth 1 -delete; rmdir "$cfg"; cfg=""
   done
 fi
 
