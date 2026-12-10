@@ -24,8 +24,10 @@ opc_nix_seed() {
 
     # Fallback seed only. Containers that mount opc-nix get a volume the
     # nix-daemon service already seeded (they wait on its healthcheck); this
-    # branch is for the ones that mount no nix volume at all (e.g. buzz-keys),
-    # where /nix is a throwaway container layer.
+    # branch is for a container that mounts no nix volume at all, where /nix
+    # is a throwaway container layer (an ad-hoc `docker run`). No compose
+    # service takes it: one-shots set `entrypoint:` to their script and skip
+    # this file, so they do not copy the seed into their own layer.
     if [ ! -e /nix/var/nix/db/db.sqlite ]; then
         echo "[nix] no shared store visible: seeding local /nix from /nix-seed"
         mkdir -p /nix

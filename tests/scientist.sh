@@ -16,9 +16,8 @@ PASS=0
 FAIL=0
 
 # `docker compose up -d` returning is NOT the same as the stack being ready,
-# and on a fresh install the gap is minutes wide: frontdoor only starts after
-# buzz-bootstrap exits, and buzz-bootstrap's first boot installs the whole mise
-# toolchain (node + rust + omp) before it adds anybody to the relay. So the
+# and on a fresh install the gap is minutes wide: frontdoor's own first boot
+# installs the whole mise toolchain (node + rust + omp) onto its volume. So the
 # moment setup.sh returns, frontdoor's entrypoint is still seeding — and one
 # check below has `test -s /opt/data/.agent.nsec` as its PRECONDITION (it is
 # the chief of staff's key, written by that entrypoint). Missing precondition

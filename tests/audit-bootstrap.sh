@@ -168,6 +168,30 @@ PYEOF
 then ok "hermes depends_on buzz-keys"; else bad "hermes depends_on buzz-keys"; fi
 has "entrypoint also waits for the key"  patches/hermes/hermes-entrypoint.sh  'wait_for_keys /keys/paperclip-api.key /keys/tencentdb-admin-user-id /keys/scientist.nsec'
 
+echo "── one-shots on the relay image skip the relay entrypoint ──"
+# buzz-entrypoint.sh seeds nix and mise. A one-shot mounts neither volume, so
+# that seed lands in its throwaway container layer: 3.8GB per container, plus
+# node/bun/rust/omp downloads on every recreate. buzz-keys gates the whole
+# stack's start. The one-shot scripts only need base-image tools, so each
+# one-shot must name its script as `entrypoint:`. A `command:` would still run
+# through the relay entrypoint.
+if python3 - <<'PYEOF'
+import re, sys
+svc = open("docker-compose.yml").read()
+blocks = re.findall(r"\n  ([a-z][a-z0-9-]*):\n(.*?)(?=\n  [a-z][a-z0-9-]*:\n|\nvolumes:\n)", svc, re.S)
+bad = [name for name, body in blocks
+       if "/buzz:local" in body and 'restart: "no"' in body
+       and "\n    entrypoint:" not in body]
+seen = {name for name, body in blocks if "/buzz:local" in body and 'restart: "no"' in body}
+if not {"buzz-keys", "buzz-bootstrap"} <= seen:
+    print("  relay-image one-shots not found:", {"buzz-keys", "buzz-bootstrap"} - seen)
+    sys.exit(1)
+if bad:
+    print("  run through buzz-entrypoint.sh:", ", ".join(bad))
+sys.exit(1 if bad else 0)
+PYEOF
+then ok "buzz-keys/buzz-bootstrap set entrypoint"; else bad "buzz-keys/buzz-bootstrap set entrypoint"; fi
+
 echo "── idempotence: re-running a producer must not duplicate ──"
 has "keys: only generates what is absent"    patches/buzz/generate-keys.sh       'already present'
 has "cron: guarded by job name"              patches/hermes/hermes-entrypoint.sh 'grep -q "experiment-queue"'

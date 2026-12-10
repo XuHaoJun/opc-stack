@@ -178,7 +178,13 @@ services:
     depends_on:
       nix-seed:
         condition: service_completed_successfully
-    command: ["/usr/local/bin/opc-generate-keys.sh"]
+    # `entrypoint`, not `command`: a command runs through buzz-entrypoint.sh,
+    # which seeds nix and mise. This one-shot mounts neither volume, so that
+    # seed went into its container layer: 3.8GB, plus node/bun/rust/omp
+    # downloads on every recreate, while the whole stack waited on this
+    # container. The script only needs base-image tools and buzz-admin.
+    # Guarded by tests/audit-bootstrap.sh.
+    entrypoint: ["/usr/local/bin/opc-generate-keys.sh"]
     volumes:
       - opc-keys:/keys
 
@@ -293,7 +299,8 @@ services:
   buzz-bootstrap:
     image: ${IMAGE_PREFIX:-opc}/buzz:local
     restart: "no"
-    command: ["/usr/local/bin/opc-add-member.sh"]
+    # `entrypoint`, not `command`. The reason is the same as for buzz-keys.
+    entrypoint: ["/usr/local/bin/opc-add-member.sh"]
     depends_on:
       buzz:
         condition: service_healthy
@@ -310,7 +317,6 @@ services:
       BUZZ_S3_ADDRESSING_STYLE: path
     volumes:
       - opc-keys:/keys:ro
-      - frontdoor-omp:/root/.omp
 
   # Buzz front door: buzz-acp spawning `hermes acp` (PRD Decision D topology).
   frontdoor:
@@ -1559,7 +1565,6 @@ volumes:
   hermes-mise:
   paperclip-mise:
   buzz-omp:
-  frontdoor-omp:
   hermes-omp:
   tencentdb-core-data:
   tencentdb-core-config:

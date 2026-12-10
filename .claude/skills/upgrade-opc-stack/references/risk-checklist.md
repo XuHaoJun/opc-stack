@@ -7,7 +7,7 @@ Source of truth for `upgrade-opc-stack` skill checks. Keep in sync when
 
 | Component | Stateful (back up) | Regenerable (never back up) |
 |---|---|---|
-| buzz | `buzz-pgdata` `buzz-redisdata` `buzz-miniodata` `buzz-git` `frontdoor-hermes` `opc-keys` | `buzz-nix` `buzz-omp` `frontdoor-nix` `frontdoor-omp` |
+| buzz | `buzz-pgdata` `buzz-redisdata` `buzz-miniodata` `buzz-git` `frontdoor-hermes` `opc-keys` | `buzz-nix` `buzz-omp` `frontdoor-nix` |
 | hermes | `hermes-data` `hermes-profiles` `frontdoor-hermes` | `hermes-nix` `hermes-omp` |
 | paperclip | `paperclip-data` `opc-prototypes` `opc-prototyper-home` `opc-assets` `opc-keys` | `paperclip-mise` |
 | tencentdb | `tencentdb-core-data` `tencentdb-core-config` `tencentdb-hub-data` `tencentdb-proxy-data` | — |

@@ -130,7 +130,7 @@ esac
 
 # ── 4. Read the agent pubkey (public; never read the agent nsec) ─────────────
 set +e
-agent_raw="$(docker compose run --rm --no-deps buzz-bootstrap cat /keys/agent.pub 2>&1)"
+agent_raw="$(docker compose run --rm --no-deps --entrypoint cat buzz-bootstrap /keys/agent.pub 2>&1)"
 rc=$?
 set -e
 [ "$rc" -eq 0 ] || die "cannot read agent pubkey (exit $rc): $(printf '%s' "$agent_raw" | tail -n 1)"

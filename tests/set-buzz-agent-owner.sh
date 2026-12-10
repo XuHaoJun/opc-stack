@@ -109,7 +109,9 @@ case "$*" in
             *) printf 'fake: unexpected psql query: %s\n' "$sql" >&2; exit 1 ;;
         esac
         exit 0 ;;
-    *"compose run --rm --no-deps"*)
+    # Exact form: buzz-bootstrap's entrypoint is opc-add-member.sh, so without
+    # `--entrypoint cat` the trailing args would be ignored and add-member would run.
+    *"compose run --rm --no-deps --entrypoint cat buzz-bootstrap /keys/agent.pub"*)
         printf '%s\n' "$FAKE_AGENT"; exit 0 ;;
     *"image inspect"*)
         exit 0 ;;
