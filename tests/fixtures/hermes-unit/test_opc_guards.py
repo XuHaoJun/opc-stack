@@ -134,6 +134,48 @@ assert not [n for n in left if 'lock' in n or n.endswith('.pid') or n.startswith
 assert not (home / 'gateway.lock').exists() and not (home / 'gateway.pid').exists()
 assert not gateway_processes(), gateway_processes()
 
+# --- attach-only refuses gateway owner commands ----------------------------
+# hermes-dashboard sets the flag; its restart action (POST /api/gateway/restart) and its onboarding
+# auto-restart spawn `hermes gateway restart`, which would start the chief's gateway inside the
+# dashboard container (with the dashboard's env). Only status/list stay allowed.
+from hermes_cli import gateway as gw  # noqa: E402
+
+assert opc_guards.refuse_gateway_command('restart') is None  # no flag: upstream behaviour
+ran = []
+real_subcommands = dict(gw._GATEWAY_SUBCOMMANDS)
+for key in list(gw._GATEWAY_SUBCOMMANDS):
+    gw._GATEWAY_SUBCOMMANDS[key] = lambda args, key=key: ran.append(key)
+os.environ['OPC_HERMES_GATEWAY_ATTACH_ONLY'] = '1'
+try:
+    for sub in ('status', 'list'):
+        gw._gateway_command_inner(SimpleNamespace(gateway_command=sub))
+    assert ran == ['status', 'list'], ran
+    for sub in (None, 'run', 'start', 'restart', 'stop', 'install', 'uninstall', 'setup', 'migrate',
+                'migrate-legacy'):
+        try:
+            gw._gateway_command_inner(SimpleNamespace(gateway_command=sub))
+        except SystemExit as exc:
+            assert exc.code == 1, (sub, exc.code)
+        else:
+            raise AssertionError(f'attach-only ran `gateway {sub}`')
+    assert ran == ['status', 'list'], ran
+finally:
+    os.environ.pop('OPC_HERMES_GATEWAY_ATTACH_ONLY')
+    gw._GATEWAY_SUBCOMMANDS.clear()
+    gw._GATEWAY_SUBCOMMANDS.update(real_subcommands)
+
+# The real CLI path the dashboard spawns: refused before anything runs, nothing left in the home.
+home = Path(tempfile.mkdtemp(prefix='opc-guards-cli-'))
+home.chmod(0o700)
+env = dict(os.environ, OPC_HERMES_GATEWAY_ATTACH_ONLY='1', HERMES_HOME=str(home))
+out = subprocess.run([sys.executable, '-c', 'import sys; from hermes_cli.main import main; sys.exit(main())',
+                      'gateway', 'restart', '--interrupt'],
+                     env=env, capture_output=True, text=True, timeout=120)
+assert out.returncode == 1 and 'attach-only' in out.stderr, (out.returncode, out.stdout[-2000:], out.stderr[-4000:])
+assert not [n for n in os.listdir(home) if 'lock' in n or n.endswith('.pid') or n.startswith('gateway')], \
+    os.listdir(home)
+assert not gateway_processes(), gateway_processes()
+
 # --- observer dashboard: a fresh import with the flag set --------------------
 probe = r'''
 import os

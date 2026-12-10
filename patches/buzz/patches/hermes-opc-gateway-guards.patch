@@ -1,5 +1,18 @@
+diff --git a/hermes_cli/gateway.py b/hermes_cli/gateway.py
+index f50ca01..b3b36f3 100644
+--- a/hermes_cli/gateway.py
++++ b/hermes_cli/gateway.py
+@@ -5515,6 +5515,8 @@ _GATEWAY_SUBCOMMANDS = {
+ 
+ 
+ def _gateway_command_inner(args):
++    from hermes_cli import opc_guards
++    opc_guards.refuse_gateway_command(getattr(args, "gateway_command", None))
+     handler = _GATEWAY_SUBCOMMANDS.get(getattr(args, "gateway_command", None))
+     if handler is not None:
+         handler(args)
 diff --git a/hermes_cli/gateway_runtime.py b/hermes_cli/gateway_runtime.py
-index 5610712b..df3b7b50 100644
+index 5610712..df3b7b5 100644
 --- a/hermes_cli/gateway_runtime.py
 +++ b/hermes_cli/gateway_runtime.py
 @@ -494,6 +494,9 @@ def ensure_gateway_runtime(profile_home: str | Path, *, timeout: float | None =
@@ -14,10 +27,10 @@ index 5610712b..df3b7b50 100644
          RuntimeStartError, discover_existing_gateway_service, remaining,
 diff --git a/hermes_cli/opc_guards.py b/hermes_cli/opc_guards.py
 new file mode 100644
-index 00000000..d3b00f4a
+index 0000000..cec45f6
 --- /dev/null
 +++ b/hermes_cli/opc_guards.py
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,88 @@
 +"""OPC deployment guards: one supervised gateway per home, everything else only attaches or observes.
 +
 +In OPC the Chief-of-Staff gateway is started and kept alive by an external supervisor. Two other
@@ -28,6 +41,11 @@ index 00000000..d3b00f4a
 +  yet, coming up or going away (``absent``/``starting``/``draining``: a turn right after a container
 +  restart, before the supervisor's gateway has even taken its lock) is waited out, never raced with a
 +  spawn, never replaced (no stale-owner or sessions-only upgrade).
++  The same flag refuses every ``hermes gateway`` subcommand but ``status``/``list``
++  (``refuse_gateway_command``): the dashboard's restart action (``POST /api/gateway/restart``) and its
++  onboarding auto-restart spawn ``hermes gateway restart``, which would otherwise start a gateway in
++  the dashboard container, with the dashboard's environment. The supervisor clears the flag for its
++  own ``gateway run``.
 +- the observer dashboard (``OPC_HERMES_DASHBOARD_OBSERVER=1``): no embedded chat (``/chat``,
 +  ``/api/pty``, ``/api/ws``) and no session relay, so it neither hosts sessions nor starts a gateway.
 +
@@ -38,6 +56,7 @@ index 00000000..d3b00f4a
 +from __future__ import annotations
 +
 +import os
++import sys
 +import time
 +from pathlib import Path
 +from typing import TYPE_CHECKING
@@ -54,6 +73,9 @@ index 00000000..d3b00f4a
 +_PENDING = frozenset({"absent", "starting", "draining"})
 +_POLL_S = 0.5
 +_PROBE_S = 2.0
++#: ``hermes gateway`` subcommands that only read; every other one can start, stop, restart, install or
++#: migrate a gateway (``None`` is a bare ``hermes gateway``, i.e. ``run``).
++_READ_ONLY_GATEWAY_COMMANDS = frozenset({"status", "list"})
 +
 +
 +def observer() -> bool:
@@ -85,8 +107,20 @@ index 00000000..d3b00f4a
 +        if left <= 0:
 +            return found
 +        time.sleep(min(_POLL_S, left))
++
++
++def refuse_gateway_command(subcommand: str | None) -> None:
++    """Attach-only: exit 1 before any ``hermes gateway`` subcommand other than ``status``/``list`` runs.
++
++    A no-op without the flag. The supervised gateway is started and restarted by its supervisor only;
++    a ``run``/``start``/``restart`` here would be a second owner in the wrong container."""
++    if not attach_only() or subcommand in _READ_ONLY_GATEWAY_COMMANDS:
++        return
++    print(f"hermes gateway {subcommand or 'run'}: refused: this process is attach-only ({ATTACH_ONLY_ENV}=1); "
++          "the supervised gateway is started and restarted by its supervisor only", file=sys.stderr)
++    raise SystemExit(1)
 diff --git a/hermes_cli/web_server.py b/hermes_cli/web_server.py
-index 4e9c2fdd..ea988901 100644
+index 4e9c2fd..ea98890 100644
 --- a/hermes_cli/web_server.py
 +++ b/hermes_cli/web_server.py
 @@ -289,7 +289,9 @@ def _ssh_runtime_intact() -> bool:
@@ -101,7 +135,7 @@ index 4e9c2fdd..ea988901 100644
  from hermes_cli.web_upload_limit import ChatFileUploadLimitMiddleware
  
 diff --git a/hermes_cli/web_server_session_relay.py b/hermes_cli/web_server_session_relay.py
-index 5a7cd9e1..d4b8c148 100644
+index 5a7cd9e..d4b8c14 100644
 --- a/hermes_cli/web_server_session_relay.py
 +++ b/hermes_cli/web_server_session_relay.py
 @@ -91,6 +91,9 @@ def hosted_rooms_on_gateway(app: Any) -> bool:
