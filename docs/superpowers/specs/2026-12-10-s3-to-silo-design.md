@@ -57,7 +57,7 @@
 
 - `devenv-s3`：image 換 Silo pin；**必須加 `command: ["server", "/data"]`**（image 的 CMD 是不帶參數的 `silo`，RustFS 靠 `RUSTFS_VOLUMES` 不需要 command）。env 由 `RUSTFS_*` 改為 `MINIO_ROOT_USER/PASSWORD`（值仍取 `DEVENV_S3_ROOT_USER/PASSWORD`）+ **`MINIO_BROWSER: "off"`**（不只是不發佈 port：未關時 console 會聽一個隨機 port，且 9000 上的匿名瀏覽器 GET 會被 redirect 到 console）。port `127.0.0.1:${DEVENV_S3_PORT:-9002}:9000` 不變。
 - **healthcheck 用 cluster 範圍**：`["CMD", "silo", "healthcheck", "cluster"]`（或 `curl -f …/minio/health/cluster`）。理由：Silo 的 `live`/`ready` 在 object layer 與 IAM 初始化完成前就回 200（IAM 在背景 goroutine 啟動），只有 `/minio/health/cluster` 在 object layer + bucket metadata + IAM 都就緒前回 503；`providers/s3.sh` 的 `mc ready` 用的就是它，所以 provider 端本來就對。**RustFS 那條「health 早於真正就緒」的坑在 Silo 一樣存在**，`tests/devenv-s3.sh` 的 recreate 後等待改 poll `/minio/health/cluster`，並保留帶認證的 API-ready 迴圈；leases.md 的坑改寫成「Silo 的 live/ready 也早於 IAM 就緒」，不是刪掉。
-- **volume 改新名 `devenv-s3-v2`**（不把實作名寫進 volume，下次再換不會留下誤導的名字）。理由：RustFS 的 on-disk 格式 Silo 不認得。舊 `devenv-s3-data` 不自動刪；SETUP.md 給「確認 → 備份 → 手動移除」指令。前提條件（plan 與 SETUP 都要寫）：`SELECT count(*) FROM devenv_tenant WHERE s3_bucket IS NOT NULL` 必須為 0，否則 operator 明確接受那些租約 reprovision 後是空 bucket。
+- **volume 改新名 `devenv-s3-silo-data`**（使用者選擇：名字標明實作，一眼看出是 Silo）。理由：RustFS 的 on-disk 格式 Silo 不認得。舊 `devenv-s3-data` 不自動刪；SETUP.md 給「確認 → 備份 → 手動移除」指令。前提條件（plan 與 SETUP 都要寫）：`SELECT count(*) FROM devenv_tenant WHERE s3_bucket IS NOT NULL` 必須為 0，否則 operator 明確接受那些租約 reprovision 後是空 bucket。
 - paperclip image：`minio-client` stage 改 `FROM` mc pin（binary 仍在 `/usr/bin/mc`、`CGO_ENABLED=0`，`COPY --from=minio-client /usr/bin/mc` 不變）；`providers/s3.sh` 用到的 `mb`、`admin user add/list/remove`、`admin policy create/attach/list/remove`、`rb --force`、`ls`、`ready`、`MC_HOST_*` 在此 pin 都存在且 JSON 欄位相同（`accessKey`、`policy`），policy 重複 attach 容忍 already-applied → reprovision 仍冪等。gate 重驗。
 - `patches/paperclip/devenv/shared.sh` 的 podenv 導流表加 `silo=s3`（與 `minio=s3`、`rustfs=s3` 並列）。
 
@@ -79,14 +79,14 @@ AGENTS.md（架構 devenv 段 :90、:103、不變量 9/10 的 volume 名與 Rust
 - 離線：
   - 結構：`docker compose config --images` 與 `patches/**/Dockerfile` 的所有 `FROM` 不含 `minio/`、`quay.io/minio/`。
   - 匿名 pull：`DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect <pin>` 對兩個 Silo/mc pin（可擴及所有外部 image）。
-  - pin 一致性（見 Pin 政策）；`tests/devenv-s3.sh` 結構段改 Silo（pin、named volume `devenv-s3-v2`、`MINIO_BROWSER == "off"`、paperclip 不被 S3 health-gate）。
+  - pin 一致性（見 Pin 政策）；`tests/devenv-s3.sh` 結構段改 Silo（pin、named volume `devenv-s3-silo-data`、`MINIO_BROWSER == "off"`、paperclip 不被 S3 health-gate）。
 - 旁路：`tests/fresh-install.sh --keep` → setup + 全部 gate（含 `tests/devenv-s3.sh` live 全套與三條 dead-S3）+ Buzz 媒體上傳/下載。另以現役 `buzz-miniodata` 備份還原進旁路 volume，驗 Silo 讀得到既有 bucket/物件且 checksum 一致、bucket 仍 private。
 - 現役：備份（上一節）→ 換 image → `tests/connectivity.sh`、`tests/devenv-s3.sh`、Buzz 上傳實測、物件 checksum 比對；失敗走 GATE B。
 
-## 需要使用者決定（附建議預設）
+## 使用者決定（2026-12-10）
 
-1. Pin 政策：「等於或新於上游（新於需寫理由）」—— 建議採用（上游已落後 6 個含安全修正的 release）。
-2. Buzz 上游若離開 Silo：devenv 預設留在 Silo、自己的 pin —— 建議採用。
-3. buzz-minio console：預設 `MINIO_BROWSER=off`（使用者若有在用 console 再開）。
-4. ~~buzz-media 是否刻意公開~~：已實測為 `private`，`mc anonymous set none` 不改變行為。
-5. devenv 新 volume 名：`devenv-s3-v2` —— 建議採用。
+1. Pin 政策：等於或新於 Buzz 上游 canonical pin（新於需寫理由）；初版等於。
+2. Buzz 上游若離開 Silo：devenv 留在 Silo、用 opc 自己的 pin（preflight 報 finding 供人決定是否跟隨）。
+3. buzz-minio 與 devenv-s3 都 `MINIO_BROWSER=off`。
+4. buzz-media 已實測為 `private`，`mc anonymous set none` 不改變行為。
+5. devenv 新 volume 名：`devenv-s3-silo-data`。
