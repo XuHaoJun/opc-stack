@@ -319,7 +319,7 @@ COPY opc/patches/hermes-acp-memory-ingress.patch opc/patches/hermes-opc-gateway-
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git patch \
     && rm -rf /var/lib/apt/lists/* \
-    && git clone --depth 1 --branch v1.0.0 \
+    && git clone --depth 1 --branch v1.0.1 \
         https://github.com/NousResearch/hermes-agent.git /opt/hermes-src \
     && (cd /opt/hermes-src \
         && patch -p1 --fuzz=0 --no-backup-if-mismatch < /tmp/hermes-acp-memory-ingress.patch \
@@ -367,9 +367,9 @@ RUN /usr/bin/python3 -c 'from pathlib import Path; from pm import installed_pack
     && /opt/hermes-src/.venv/bin/python -c 'import sysconfig; from pathlib import Path; binding = Path(sysconfig.get_path("purelib")) / "hermes-agent.pth"; binding.write_text("/opt/hermes-src\n", encoding="utf-8"); binding.chmod(0o444)' \
     && python3 -c 'from pathlib import Path; from pm import stage_manager_runtime; from scripts.bundles.payload import seal_pm_runtime; root = Path("/opt/hermes-src"); python = Path("/usr/local/bin/python3").resolve(); stage_manager_runtime(python=python, destination=root / "pm-runtime", project=root / "pm"); seal_pm_runtime(root, python)' \
     && python3 scripts/write_install_stamp.py --output /opt/hermes-src/install-stamp.json \
-        --commit "$(git rev-parse HEAD)" --base-version 1.0.0 --display-version 1.0.0 \
+        --commit "$(git rev-parse HEAD)" --base-version 1.0.1 --display-version 1.0.1 \
         --distance 0 --source opc --distribution docker --update-mechanism external --runtime-dir tools \
-    && python3 -c 'import json; from pathlib import Path; root = Path("/opt/hermes-src"); path = root / "install-stamp.json"; stamp = json.loads(path.read_text()); stamp["pmRuntime"] = str(root / "pm-runtime"); path.write_text(json.dumps(stamp) + "\n"); (root / ".install_method").write_text("docker\n"); marker = Path("/etc/hermes/image-provenance.json"); marker.parent.mkdir(parents=True, exist_ok=True); marker.write_text(json.dumps({"schema":1,"deployment_kind":"image","manager":"docker","image":"opc/frontdoor","version":"1.0.0","revision":stamp["commit"]}) + "\n"); marker.chmod(0o444)' \
+    && python3 -c 'import json; from pathlib import Path; root = Path("/opt/hermes-src"); path = root / "install-stamp.json"; stamp = json.loads(path.read_text()); stamp["pmRuntime"] = str(root / "pm-runtime"); path.write_text(json.dumps(stamp) + "\n"); (root / ".install_method").write_text("docker\n"); marker = Path("/etc/hermes/image-provenance.json"); marker.parent.mkdir(parents=True, exist_ok=True); marker.write_text(json.dumps({"schema":1,"deployment_kind":"image","manager":"docker","image":"opc/frontdoor","version":"1.0.1","revision":stamp["commit"]}) + "\n"); marker.chmod(0o444)' \
     && chmod 0644 /opt/hermes-src/tools/facts.json \
     && rm -f /opt/hermes-src/.venv/.lock /opt/hermes-src/pm-runtime/.lock
 
