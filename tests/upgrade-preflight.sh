@@ -91,6 +91,13 @@ pub fn format_prompt(batch: &FlushBatch) -> Vec<String> {
 EOF
 printf 'fn session_prompt_blocks_with_idle_timeout() {}\n' > "$b/crates/buzz-acp/src/pool.rs"
 printf 'fn build_prompt_params() {}\n' > "$b/crates/buzz-acp/src/acp.rs"
+# The builder stage applies three more overlays after the memory-ingress one
+# (event tag CLI, event gate, self-delete tombstone). Each is probed in that order.
+mkdir -p "$b/crates/buzz-cli/src/commands" "$b/crates/buzz-relay/src/handlers"
+printf 'pub fn send_message(args: Args) {\n    post(args)\n}\n' > "$b/crates/buzz-cli/src/commands/messages.rs"
+printf 'pub mod commands;\n' > "$b/crates/buzz-cli/src/lib.rs"
+printf 'pub fn gate(event: &Event) -> bool {\n    true\n}\n' > "$b/crates/buzz-acp/src/lib.rs"
+printf 'pub fn on_delete(event: &Event) {\n    remove(event)\n}\n' > "$b/crates/buzz-relay/src/handlers/side_effects.rs"
 # ── Silo/mc pins: opc's own copies (compose + paperclip Dockerfile) and the four
 # upstream copies at the fixture tags. The preflight reads the TARGET tag with
 # `git show`, so these are plain text, not a parsed compose file.
@@ -136,11 +143,46 @@ cat > "$fx/patches/buzz/patches/opc-memory-ingress-meta.patch" <<'EOF'
      blocks
  }
 EOF
+cat > "$fx/patches/buzz/patches/opc-event-tag-cli.patch" <<'EOF'
+--- a/crates/buzz-cli/src/commands/messages.rs
++++ b/crates/buzz-cli/src/commands/messages.rs
+@@ -1,3 +1,4 @@
+ pub fn send_message(args: Args) {
++    let args = with_opc_event_tag(args);
+     post(args)
+ }
+--- a/crates/buzz-cli/src/lib.rs
++++ b/crates/buzz-cli/src/lib.rs
+@@ -1 +1,2 @@
+ pub mod commands;
++pub mod opc_event;
+EOF
+cat > "$fx/patches/buzz/patches/opc-event-gate.patch" <<'EOF'
+--- a/crates/buzz-acp/src/lib.rs
++++ b/crates/buzz-acp/src/lib.rs
+@@ -1,3 +1,4 @@
+ pub fn gate(event: &Event) -> bool {
++    if opc_event_seen(event) { return false; }
+     true
+ }
+EOF
+cat > "$fx/patches/buzz/patches/opc-self-delete-tombstone.patch" <<'EOF'
+--- a/crates/buzz-relay/src/handlers/side_effects.rs
++++ b/crates/buzz-relay/src/handlers/side_effects.rs
+@@ -1,3 +1,4 @@
+ pub fn on_delete(event: &Event) {
++    tombstone_self_delete(event);
+     remove(event)
+ }
+EOF
 
 git -C "$b" checkout -q v1.0.0
 run buzz v1.1.0
 expect_rc 0 "buzz additions-only"
 expect_out "migrations added: 1" "buzz additions-only"
+expect_out "event tag CLI patch applies cleanly at v1.1.0" "buzz additions-only"
+expect_out "event gate patch applies cleanly at v1.1.0" "buzz additions-only"
+expect_out "self-delete tombstone patch applies cleanly at v1.1.0" "buzz additions-only"
 
 git -C "$b" checkout -q master 2>/dev/null || git -C "$b" checkout -q main
 printf 'CREATE TABLE a2();\n' > "$b/migrations/0001_a.sql"
@@ -161,6 +203,19 @@ run buzz v1.3.0
 expect_rc 1 "buzz-acp anchor renamed"
 expect_out "anchor GONE at v1.3.0: pub fn format_prompt(" "buzz-acp anchor renamed"
 expect_out "does NOT apply" "buzz-acp anchor renamed"
+
+# The later builder overlays were never probed: drift there surfaced only as a
+# failed `docker compose build`. Each one breaking alone is named alone.
+git -C "$b" checkout -q master 2>/dev/null || git -C "$b" checkout -q main
+git -C "$b" checkout -q v1.0.0 -- crates/buzz-acp/src/queue.rs
+sed -i 's/    remove(event)/    purge(event)/' "$b/crates/buzz-relay/src/handlers/side_effects.rs"
+git_tag "$b" v1.4.0
+git -C "$b" checkout -q v1.0.0
+run buzz v1.4.0
+expect_rc 1 "buzz tombstone patch context moved"
+expect_out "self-delete tombstone patch does NOT apply at v1.4.0" "buzz tombstone patch context moved"
+expect_out "event gate patch applies cleanly at v1.4.0" "buzz tombstone patch context moved"
+expect_out "memory-ingress metadata patch applies cleanly at v1.4.0" "buzz tombstone patch context moved"
 
 # Same pins at v1.1.0 (the earlier additions-only case): silent on Silo/mc.
 git -C "$b" checkout -q v1.0.0
@@ -713,3 +768,37 @@ echo "PASS  hermes private argv helpers tracked"
 echo "PASS  tencentdb overlay patch dry-run against the target tag"
 echo "PASS  tencentdb binding format + hub build context"
 echo "PASS  paperclip lock/runtime overlays independently reject context drift"
+
+# ── probe lists match the builds ─────────────────────────────────────────
+# Every probe gap so far was a list that drifted from what the Dockerfile
+# actually applies (three buzz overlays were never probed). Compare the real
+# Dockerfiles with the real preflight: order matters where the build stacks
+# patches on one tree (buzz builder, hermes source), membership where it does
+# not (paperclip applies its overlays in separate stages).
+dockerfile_patches() { # <Dockerfile> → patch basenames in first-application order
+    grep -oE '< /tmp/[A-Za-z0-9@._-]+\.patch' "$REPO_ROOT/$1" | sed 's#< /tmp/##; s#\.patch$##' | awk '!seen[$0]++'
+}
+preflight_section() { # <component> → that case arm of the real preflight
+    awk -v arm="$1)" '$0 == arm {on=1; next} on && /^  ;;$/ {exit} on' "$REPO_ROOT/scripts/upgrade-preflight.sh"
+}
+chain_of() { # <component> → patch basenames named in probe_patch_chain specs, in order
+    preflight_section "$1" | grep -oE '\|patches/[a-z]+/patches/[A-Za-z0-9._-]+\.patch\|' | sed 's#.*/##; s#\.patch|$##'
+}
+want="$(dockerfile_patches patches/buzz/Dockerfile | grep -v '^hermes-')"
+got="$(chain_of buzz)"
+[ "$want" = "$got" ] || fail "buzz probe chain differs from patches/buzz/Dockerfile:
+  Dockerfile: $(echo $want)
+  preflight:  $(echo $got)"
+want="$(dockerfile_patches patches/hermes/Dockerfile)"
+got="$(chain_of hermes)"
+[ "$want" = "$got" ] || fail "hermes probe chain differs from patches/hermes/Dockerfile:
+  Dockerfile: $(echo $want)
+  preflight:  $(echo $got)"
+[ "$want" = "$(dockerfile_patches patches/buzz/Dockerfile | grep '^hermes-')" ] || \
+    fail "patches/buzz/Dockerfile applies the hermes patches in a different order than patches/hermes/Dockerfile"
+want="$(dockerfile_patches patches/paperclip/Dockerfile | grep -v '@' | sort)"
+got="$(preflight_section paperclip | sed -n 's/^ *for overlay in \(.*\); do$/\1/p' | tr ' ' '\n' | sort)"
+[ "$want" = "$got" ] || fail "paperclip overlay probes differ from patches/paperclip/Dockerfile:
+  Dockerfile: $(echo $want)
+  preflight:  $(echo $got)"
+echo "PASS  preflight probes exactly the patches the Dockerfiles apply"

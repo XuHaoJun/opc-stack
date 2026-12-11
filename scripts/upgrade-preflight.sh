@@ -253,8 +253,14 @@ buzz)
       finding "buzz-acp anchor GONE at $TAG: $anchor — the memory-ingress patch must be regenerated"
     fi
   done
+  # The builder stage applies these four, in this order, with --fuzz=0
+  # (patches/buzz/Dockerfile). tests/upgrade-preflight.sh fails if this list and
+  # the Dockerfile's drift apart.
   probe_patch_chain \
-    "memory-ingress metadata patch|patches/buzz/patches/opc-memory-ingress-meta.patch|regenerate it, or the buzz build stops"
+    "memory-ingress metadata patch|patches/buzz/patches/opc-memory-ingress-meta.patch|regenerate it, or the buzz build stops" \
+    "event tag CLI patch|patches/buzz/patches/opc-event-tag-cli.patch|regenerate it, or the buzz build stops" \
+    "event gate patch|patches/buzz/patches/opc-event-gate.patch|regenerate it, or the buzz build stops" \
+    "self-delete tombstone patch|patches/buzz/patches/opc-self-delete-tombstone.patch|regenerate it, or the buzz build stops"
 
   # Silo/mc pins. opc runs Buzz upstream's pinned pgsty/silo + pgsty/mc (buzz-minio,
   # buzz-minio-init, devenv-s3, paperclip's minio-client stage). Read the TARGET tag
@@ -431,7 +437,8 @@ hermes)
     note "dashboard→Webapp move gate unchanged (D3 still Cloud-only)"
   fi
   # Both image builds apply these two, in this order, with --fuzz=0
-  # (patches/hermes/Dockerfile and patches/buzz/Dockerfile).
+  # (patches/hermes/Dockerfile and patches/buzz/Dockerfile; tests/upgrade-preflight.sh
+  # holds this list to both).
   probe_patch_chain \
     "ACP sidecar patch|patches/buzz/patches/hermes-acp-memory-ingress.patch|regenerate it, or the frontdoor build stops" \
     "gateway guards patch|patches/buzz/patches/hermes-opc-gateway-guards.patch|dashboard observer/attach-only would break"

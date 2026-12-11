@@ -122,8 +122,11 @@ memorized — this table is the starting hint list.
   on the v0.23.0 → v1.0.0 port, expect more). `hermes-opc-gateway-guards.patch` =
   **MEDIUM** (dashboard observer seam is stable; the attach-only early return sits
   in the high-churn `ensure_gateway_runtime`). Run `tests/hermes-patches.sh`
-  (offline, applies both on the reference image and runs
-  `tests/fixtures/hermes-unit/`) before blaming anything else.
+  (offline, applies both on upstream's image of the pinned tag and runs
+  `tests/fixtures/hermes-unit/`; it fails if that image's install-stamp
+  commit is not `upstream/hermes` HEAD) before blaming anything else. To try
+  the patches on a target BEFORE upgrading, set
+  `OPC_HERMES_REF_IMAGE=nousresearch/hermes-agent:<tag>`.
 - **hermes decision D3 (dashboard → Webapp)** — upstream is moving the
   management pages into the Webapp. The public tracker #160209 closed on
   2026-12-10 with D3 moved to upstream's private Linear, so reading the issue no

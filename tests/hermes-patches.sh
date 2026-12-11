@@ -1,5 +1,6 @@
 #!/bin/sh
-# Offline gate for OPC's Hermes source patches. No stack, no network.
+# Offline gate for OPC's Hermes source patches. No stack; the only network use
+# is docker pulling the reference image once, if it is not local yet.
 #
 #   tests/hermes-patches.sh [--patch <file>]... [--unit <glob>]...
 #
@@ -11,6 +12,14 @@
 # given patches, in the given order; `--unit` (repeatable) is a glob matched
 # against fixture basenames. Exit 0 = all applied and all units passed, 1 = any
 # failure, 2 = usage error.
+#
+# The reference image is upstream's own image of the Hermes the submodule pins:
+# nousresearch/hermes-agent:<stable tag at upstream/hermes HEAD>, and its
+# install-stamp commit must equal that HEAD. It used to be a hard-coded digest,
+# which no upgrade step touched: after the v1.0.1 bump the gate stayed green by
+# testing v1.0.0. OPC_HERMES_REF_IMAGE overrides the choice and the commit check
+# (to try the patches on a target before upgrading); the report still names the
+# Hermes version it tested.
 #
 # The reference image ships no `patch`, so the touched files are copied out,
 # patched on the host, and copied back over /opt/hermes inside a throwaway
@@ -25,7 +34,17 @@ fail() { echo "FAIL  $1"; exit 1; }
 pass() { echo "ok    $1"; }
 usage() { echo 'usage: tests/hermes-patches.sh [--patch <file>]... [--unit <glob>]...' >&2; exit 2; }
 
-IMG=${OPC_HERMES_REF_IMAGE:-nousresearch/hermes-agent@sha256:0e964bd756f03328d591d12e5457259fdc494f014defc800dfe36798f9d392a8}
+pin_sha=''
+if [ -n "${OPC_HERMES_REF_IMAGE:-}" ]; then
+  IMG=$OPC_HERMES_REF_IMAGE
+else
+  pin_sha=$(git -C upstream/hermes rev-parse HEAD 2>/dev/null) || \
+    fail "upstream/hermes is not checked out; run 'git submodule update --init upstream/hermes' or set OPC_HERMES_REF_IMAGE"
+  pin_tag=$(bash -c '. scripts/tag-family.sh && opc_head_pin_tag upstream/hermes')
+  [ -n "$pin_tag" ] || \
+    fail "upstream/hermes HEAD ($pin_sha) carries no tag, so there is no upstream image of it; set OPC_HERMES_REF_IMAGE"
+  IMG=nousresearch/hermes-agent:$pin_tag
+fi
 UNIT_DIR=tests/fixtures/hermes-unit
 
 nl='
@@ -71,6 +90,17 @@ set +f
 command -v patch >/dev/null || fail "GNU patch is required on the host"
 command -v docker >/dev/null || fail "docker is required"
 
+# Which Hermes the image carries, from its install stamp.
+# shellcheck disable=SC2016 # script runs in the container
+ref=$(docker run --rm --network none --entrypoint sh "$IMG" -c \
+  '/opt/hermes/.venv/bin/python -I -c "import json; d = json.load(open(\"/opt/hermes/install-stamp.json\")); print(d.get(\"commit\") or \"?\", d.get(\"displayVersion\") or \"?\")"' \
+  2>/dev/null) || fail "cannot read /opt/hermes/install-stamp.json from $IMG"
+ref_sha=${ref%% *}
+ref_ver=${ref#* }
+if [ -n "$pin_sha" ] && [ "$ref_sha" != "$pin_sha" ]; then
+  fail "$IMG is Hermes $ref_ver ($ref_sha), but upstream/hermes is pinned at $pin_sha: the gate would test a different source than the build patches"
+fi
+
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT INT TERM
 mkdir "$work/src"
@@ -114,4 +144,4 @@ docker run --rm --network none \
     done
     exit $rc' sh $selected || exit 1
 
-pass "hermes patches apply and units pass on $IMG"
+pass "hermes patches apply and units pass on $IMG (Hermes $ref_ver, $ref_sha)"
