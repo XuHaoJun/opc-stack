@@ -19,6 +19,7 @@ mkdir -p "$fixture/bin" "$fixture/scripts" "$fixture/tests" \
     "$fixture/upstream/hermes" "$fixture/upstream/paperclip" \
     "$fixture/upstream/buzz" "$fixture/upstream/tencentdb-agent-memory" "$fixture/patches/buzz"
 cp scripts/upgrade.sh "$fixture/scripts/upgrade.sh"
+cp scripts/tag-family.sh "$fixture/scripts/tag-family.sh"
 # upgrade.sh now calls these two. Stubs, exit code driven by env, so the test
 # can drive every branch without a stack.
 cat > "$fixture/scripts/upgrade-preflight.sh" <<'SH'
@@ -56,7 +57,8 @@ case " $* " in
         [ -n "${FAKE_FAIL_CHECKOUT:-}" ] && exit 1
         ;;
     *' ls-remote '*) printf 'target refs/tags/v2026.8.19\n';;
-    *' describe '*) printf 'v2026.8.16\n';;
+    *' tag --points-at HEAD '*) printf 'rc.3-v2026.8.16\nv2026.8.16\nwaived-rc.3-v2026.8.16-1\n';;
+    *' describe '*) printf 'rc.3-v2026.8.16\n';;
 esac
 exit 0
 SH
@@ -72,6 +74,9 @@ FAKE_LOG="$fixture/calls" PATH="$fixture/bin:$PATH" \
     fail "upgrade script exited non-zero: $(cat "$fixture/output")"
 
 assert_called "build" "docker compose build frontdoor hermes" "$fixture/calls"
+# The old pin is the stable tag at HEAD, not the alias describe would name.
+grep -qF "checkout hermes: v2026.8.16 → v2026.8.19" "$fixture/output" || \
+    fail "old pin should be the stable tag at HEAD: $(grep -F 'checkout hermes' "$fixture/output")"
 # buzz publishes the frontdoor's Webapp port (frontdoor shares its netns), so a
 # Hermes upgrade that adds or moves that port must recreate buzz too.
 assert_called "deploy" "docker compose up -d --force-recreate buzz frontdoor hermes hermes-dashboard" "$fixture/calls"

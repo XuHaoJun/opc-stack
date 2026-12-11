@@ -35,6 +35,7 @@ mkdir -p "$fixture/bin" "$fixture/scripts" "$fixture/patches/buzz" "$data" \
     "$fixture/upstream/buzz" "$fixture/upstream/hermes" \
     "$fixture/upstream/paperclip" "$fixture/upstream/tencentdb-agent-memory"
 cp scripts/outdated.sh "$fixture/scripts/outdated.sh"
+cp scripts/tag-family.sh "$fixture/scripts/tag-family.sh"
 chmod +x "$fixture/scripts/outdated.sh"
 
 cat > "$fixture/bin/git" <<'SH'

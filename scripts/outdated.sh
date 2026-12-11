@@ -53,6 +53,8 @@
 # upstream's pin: tests/s3-pins.sh and upgrade-preflight.sh buzz compare them.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=scripts/tag-family.sh
+. scripts/tag-family.sh
 
 ORDER=(buzz hermes paperclip tencentdb)
 # Component → submodule directory. tencentdb's submodule is NOT named after the
@@ -91,21 +93,8 @@ bump() { [ "$1" -gt "$WORST" ] && WORST="$1"; return 0; }
 WARNINGS=()
 warn() { WARNINGS+=("$1"); }
 
-# Split a tag into "<prefix>\t<version>", dropping one trailing pre-release
-# segment first so a pre-release pin still names the family it belongs to.
-# The prefix is everything up to the trailing run of [0-9.] — anchoring on the
-# last non-numeric character is what keeps `desktop-v` and `@scope/pkg@` whole.
-split_tag() {
-  local tag="$1" core ver prefix
-  core="$tag"
-  if [[ "$core" =~ ^(.+[0-9])-[A-Za-z][A-Za-z0-9]*(\.[0-9]+)?$ ]]; then
-    core="${BASH_REMATCH[1]}"
-  fi
-  ver="${core##*[!0-9.]}"
-  prefix="${core%"$ver"}"
-  [[ "$ver" =~ ^[0-9]+(\.[0-9]+)+$ ]] || return 1
-  printf '%s\t%s\n' "$prefix" "$ver"
-}
+# Tag splitting and the stable-tag rule live in scripts/tag-family.sh, shared
+# with upgrade-preflight.sh and upgrade.sh so all three name the same pin.
 
 # Component-wise numeric version comparison, shared by every caller below so
 # there is exactly one ordering rule in this script. Missing components read as
@@ -197,16 +186,11 @@ for proj in "${SELECTED[@]}"; do
   pin_stable=0
   for tag in "${head_tags[@]}"; do
     [ -n "$tag" ] || continue
-    if split="$(split_tag "$tag")"; then
+    if split="$(opc_split_tag "$tag")"; then
       prefix="${split%%$'\t'*}"
       ver="${split##*$'\t'}"
       tag_stable=0
-      [ "$tag" = "$prefix$ver" ] && tag_stable=1
-      # Upstream can retain rc.N-v<version> aliases on a stable release
-      # commit. A prerelease marker in the prefix is not stable authority.
-      if [[ "${prefix,,}" =~ (^|[./_-])(alpha|beta|rc|canary|nightly|preview)([./_-]|$) ]]; then
-        tag_stable=0
-      fi
+      opc_tag_is_stable "$tag" && tag_stable=1
       if [ -z "$pin_tag" ] || [ "$tag_stable" -gt "$pin_stable" ] || {
         [ "$tag_stable" -eq "$pin_stable" ] && ver_gt "$ver" "$pin_ver" "$proj"
       }; then

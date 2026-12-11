@@ -42,8 +42,8 @@ wrong source revision.
 | Component | Scheme | Classification |
 |---|---|---|
 | buzz | `desktop-vX.Y.Z` | strip `desktop-v` → semver |
-| hermes | `vYYYY.M.D` (date) | date-based; check embedded version (`pyproject.toml` at tag) |
-| paperclip | `vYYYY.MDD.N` stable, `canary/…-canary.K` prerelease | canary = pre-release |
+| hermes | `vX.Y.Z` since v0.21.6 (earlier `vYYYY.M.D`); release commits also carry `rc.N-v…` aliases | semver; the alias is not the pin (`scripts/tag-family.sh`) |
+| paperclip | `vYYYY.MDD.N` stable, `canary/`, `beta/`, `nightly/` prerelease (often on the stable commit too) | prefixed = pre-release; the stable tag on the same commit is the pin |
 | tencentdb | `vX.Y.Z[-beta.N]` | semver + prerelease |
 
 Current pins are NOT listed here. Every version this table used to carry went
@@ -114,7 +114,9 @@ memorized — this table is the starting hint list.
   entrypoints only after reading every `_migrate_to_N` in between. PyPI
   `hermes-agent` lags the git tag: installs are editable-from-git-tag.
 - **hermes OPC source patches** (`patches/buzz/patches/hermes-*.patch`, applied
-  `--fuzz=0` to both images; upgrade-preflight probes each): maintenance cost is
+  `--fuzz=0` to both images; upgrade-preflight probes them in build order, on
+  the files named by each patch's own `--- a/` headers — a hard-coded file list
+  once omitted `hermes_cli/gateway.py` and reported a clean patch as broken): maintenance cost is
   marked per patch. `hermes-acp-memory-ingress.patch` = **HIGH** (13 files, none
   in the upstream public plugin API, the most-churned files; 6 of 20 hunks failed
   on the v0.23.0 → v1.0.0 port, expect more). `hermes-opc-gateway-guards.patch` =
@@ -122,11 +124,18 @@ memorized — this table is the starting hint list.
   in the high-churn `ensure_gateway_runtime`). Run `tests/hermes-patches.sh`
   (offline, applies both on the reference image and runs
   `tests/fixtures/hermes-unit/`) before blaming anything else.
-- **hermes upstream issue #160209 (decision D3)** — upstream is moving the
-  management pages into the Webapp. On EVERY Hermes bump check whether D3 landed:
-  if yes, evaluate enabling the Webapp on the `hermes` gateway and removing the
-  standalone `hermes-dashboard` (and invariant 8's dashboard exception). Until
-  then the dashboard stays an observer (no Chat, attach-only).
+- **hermes decision D3 (dashboard → Webapp)** — upstream is moving the
+  management pages into the Webapp. The public tracker #160209 closed on
+  2026-12-10 with D3 moved to upstream's private Linear, so reading the issue no
+  longer tells you anything. The one public trace is
+  `hermes_cli/web_routers/status.py::_hosted_webapp_move`, which sends Hermes
+  Cloud dashboards to their Webapp and returns `None` everywhere else.
+  `scripts/upgrade-preflight.sh hermes <tag>` compares that function between
+  pin and target and raises a finding when it changes or disappears. If it
+  reaches self-hosted dashboards, evaluate enabling the Webapp on the `hermes`
+  gateway and removing the standalone `hermes-dashboard` (and invariant 8's
+  dashboard exception). Until then the dashboard stays an observer (no Chat,
+  attach-only).
 - **paperclip** — `pi_local` adapter is incompatible with omp v17; agents
   use `claude_local` + `engine:"acp"` + `agentCommand:"omp acp --yolo"`.
   Since `v2026.1023.0` agent creation runs a harness environment test

@@ -33,6 +33,8 @@
 #   and adjust patches before rebuilding if in doubt.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=scripts/tag-family.sh
+. scripts/tag-family.sh
 
 PROJ="${1:-}"
 TAG="${2:-}"
@@ -111,7 +113,11 @@ git -C "$UP" fetch origin --tags --prune
 if ! git -C "$UP" ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}" | grep -q .; then
   echo "tag '$TAG' not found on upstream origin (see list above)"; exit 1
 fi
-OLD="$(git -C "$UP" describe --tags --always)"
+# The stable tag at HEAD, not `git describe`: describe names whichever tag it
+# meets first, which for Hermes v1.0.0 was the rc.3-v1.0.0 alias of the same
+# commit (scripts/tag-family.sh).
+OLD="$(opc_head_pin_tag "$UP")"
+[ -n "$OLD" ] || OLD="$(git -C "$UP" describe --tags --always)"
 if [[ "$PROJ" == hermes ]]; then
   if [[ ! "$TAG" =~ ^v[0-9]+(\.[0-9]+){2,}$ ]]; then
     echo "Hermes target must be a stable numeric v-tag like v0.21.7 or v2026.9.24: $TAG" >&2

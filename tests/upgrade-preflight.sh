@@ -52,6 +52,7 @@ git_tag() { # git_tag <dir> <tag>
 
 mkdir -p "$fx/scripts" "$fx/patches/hermes" "$fx/patches/buzz"
 cp "$REPO_ROOT/scripts/upgrade-preflight.sh" "$fx/scripts/upgrade-preflight.sh"
+cp "$REPO_ROOT/scripts/tag-family.sh" "$fx/scripts/tag-family.sh"
 chmod +x "$fx/scripts/upgrade-preflight.sh"
 
 # ── unusable inputs report exit 2, never a verdict ──────────────────────
@@ -306,6 +307,12 @@ EOF
 # The gateway guards patch is dry-run the same way; its own anchor lives in
 # gateway_runtime.py so the context-moved case below can break it alone.
 printf 'def ensure_gateway_runtime(profile_home):\n    import time\n' > "$h/hermes_cli/gateway_runtime.py"
+# The probe derives the files to archive from the patch itself. A hard-coded
+# list once omitted hermes_cli/gateway.py, and the real v1.0.1 bump reported
+# "does NOT apply" for a patch that applied cleanly: a false finding is how a
+# gate trains people to ACK findings unread. The /dev/null section is a file the
+# patch creates; it has no upstream counterpart to archive.
+printf 'def gateway_command(args):\n    return run(args)\n' > "$h/hermes_cli/gateway.py"
 cat > "$fx/patches/buzz/patches/hermes-opc-gateway-guards.patch" <<'EOF'
 --- a/hermes_cli/gateway_runtime.py
 +++ b/hermes_cli/gateway_runtime.py
@@ -313,8 +320,36 @@ cat > "$fx/patches/buzz/patches/hermes-opc-gateway-guards.patch" <<'EOF'
  def ensure_gateway_runtime(profile_home):
 +    from hermes_cli import opc_guards
      import time
+--- a/hermes_cli/gateway.py
++++ b/hermes_cli/gateway.py
+@@ -1,2 +1,3 @@
+ def gateway_command(args):
++    # opc: attach-only
+     return run(args)
+--- /dev/null
++++ b/hermes_cli/opc_guards.py
+@@ -0,0 +1 @@
++ATTACH_ONLY = True
+EOF
+# Upstream decision D3 (retire the standalone dashboard into the Webapp) left the
+# public tracker #160209; its one public trace is the gate that sends Hermes
+# Cloud dashboards to their Webapp. The probe watches that function.
+mkdir -p "$h/hermes_cli/web_routers"
+cat > "$h/hermes_cli/web_routers/status.py" <<'EOF'
+def _hosted_webapp_move():
+    if not stamped:
+        return None
+    return {"state": "ready"}
+
+
+def _fts_rebuild_status():
+    return None
 EOF
 git_tag "$h" v2026.1.1
+# Upstream keeps prerelease aliases on the release commit, and `tag --points-at`
+# lists them first alphabetically. The report must name the stable tag.
+git -C "$h" tag rc.3-v2026.1.1
+git -C "$h" tag waived-rc.3-v2026.1.1-1
 printf 'OPC_CONFIG_VERSION=40\n' > "$fx/patches/hermes/hermes-entrypoint.sh"
 run hermes v2026.1.1
 expect_rc 0 "hermes aligned config version"
@@ -328,6 +363,8 @@ git_tag "$h" v2026.2.2
 git -C "$h" checkout -q v2026.1.1
 run hermes v2026.2.2
 expect_rc 1 "hermes config version drift"
+expect_out "upgrade preflight: hermes v2026.1.1 → v2026.2.2" "hermes pin prefers the stable tag"
+expect_no_out "rc.3-v2026.1.1" "hermes pin prefers the stable tag"
 expect_out "_config_version drift" "hermes config version drift"
 expect_out "_migrate_to_41" "hermes config version drift"
 expect_out "_migrate_to_42" "hermes config version drift"
@@ -365,6 +402,80 @@ run hermes v2026.5.5
 expect_rc 1 "hermes guards patch context moved"
 expect_out "gateway guards patch does NOT apply at v2026.5.5" "hermes guards patch context moved"
 expect_out "ACP sidecar patch applies cleanly" "hermes guards patch context moved"
+
+# The builds apply the sidecar patch and THEN the guards patch to the same tree,
+# so a guards hunk may legitimately sit on a line the sidecar patch added. Probing
+# each patch against pristine upstream would call that a failure.
+cp "$fx/patches/buzz/patches/hermes-opc-gateway-guards.patch" "$fx/guards.keep"
+cat > "$fx/patches/buzz/patches/hermes-opc-gateway-guards.patch" <<'EOF'
+--- a/acp_adapter/content.py
++++ b/acp_adapter/content.py
+@@ -1,3 +1,4 @@
+ def blocks_to_text(text_parts):
+     # memory ingress: carry _meta alongside the joined text
++    # opc guard: attach-only
+     return "\n".join(text_parts)
+EOF
+run hermes v2026.1.1
+expect_rc 0 "hermes guards patch stacked on the sidecar patch"
+expect_out "gateway guards patch applies cleanly" "hermes guards patch stacked on the sidecar patch"
+cp "$fx/guards.keep" "$fx/patches/buzz/patches/hermes-opc-gateway-guards.patch"
+
+# A patch whose target file is gone at the tag says so by name, instead of
+# collapsing into "does NOT apply".
+git -C "$h" checkout -q master 2>/dev/null || git -C "$h" checkout -q main
+git -C "$h" checkout -q v2026.1.1 -- hermes_cli/gateway_runtime.py
+git -C "$h" rm -q hermes_cli/gateway.py
+git_tag "$h" v2026.6.6
+git -C "$h" checkout -q v2026.1.1
+run hermes v2026.6.6
+expect_rc 1 "hermes guards target gone"
+expect_out "gateway guards patch target GONE at v2026.6.6: hermes_cli/gateway.py" "hermes guards target gone"
+
+# D3: the Cloud-only gate widening (or vanishing) is the signal to re-decide the
+# standalone dashboard; an unrelated edit elsewhere in the file is not.
+git -C "$h" checkout -q master 2>/dev/null || git -C "$h" checkout -q main
+git -C "$h" checkout -q v2026.1.1 -- hermes_cli/gateway.py
+printf '\n\ndef unrelated():\n    return 1\n' >> "$h/hermes_cli/web_routers/status.py"
+git_tag "$h" v2026.6.7
+git -C "$h" checkout -q v2026.1.1
+run hermes v2026.6.7
+expect_rc 0 "hermes D3 gate untouched"
+expect_out "dashboard→Webapp move gate unchanged" "hermes D3 gate untouched"
+git -C "$h" checkout -q master 2>/dev/null || git -C "$h" checkout -q main
+sed -i 's/    if not stamped:/    if False:/' "$h/hermes_cli/web_routers/status.py"
+git_tag "$h" v2026.6.8
+git -C "$h" checkout -q v2026.1.1
+run hermes v2026.6.8
+expect_rc 1 "hermes D3 gate changed"
+expect_out "dashboard→Webapp move gate CHANGED" "hermes D3 gate changed"
+
+# ── shallow submodules: the commit count must be real or say it is not ────
+# The submodules are shallow clones. Without the history between the two tags,
+# rev-list counted 1 commit for Hermes v1.0.0..v1.0.1 (really 1545) and 4375 for
+# Paperclip v2026.1202.0..v2026.1207.0 (really 465). A wrong number reads as
+# data; "?" reads as a question.
+git -C "$h" checkout -q master 2>/dev/null || git -C "$h" checkout -q main
+printf 'x\n' > "$h/shallow-marker"
+git_tag "$h" v2026.7.7
+real="$(git -C "$h" rev-list --count v2026.1.1..v2026.7.7)"
+mv "$h" "$h.full"
+git clone -q --depth 1 --branch v2026.7.7 "file://$h.full" "$h" 2>/dev/null
+git -C "$h" fetch -q --depth 1 origin tag v2026.1.1 2>/dev/null
+git -C "$h" checkout -q v2026.1.1
+[ "$(git -C "$h" rev-parse --is-shallow-repository)" = true ] || fail "shallow fixture is not shallow"
+git -C "$h" remote set-url origin "file://$fx/no-such-origin"
+run hermes v2026.7.7
+expect_out "? commits" "shallow history, origin unreachable"
+expect_no_out "1 commits" "shallow history, origin unreachable"
+git -C "$h" remote set-url origin "file://$h.full"
+run hermes v2026.7.7
+expect_out "$real commits" "shallow history deepened from origin"
+# Same commit on both sides: there is nothing to fetch, and git refuses a
+# shallow-exclude fetch that would send nothing. Zero is known without asking.
+run hermes v2026.1.1
+expect_out "0 commits" "shallow history, target is the pin"
+rm -rf "$h"; mv "$h.full" "$h"
 
 # ── paperclip: each build overlay must apply independently ──────────────
 p="$fx/upstream/paperclip"

@@ -4,7 +4,7 @@ Buzz (對話) + Hermes (agent runtime) + Paperclip (work 控制面) + TencentDB-
 
 ## 架構
 
-- **`upstream/`** = 4 個 git submodule, pin 在 upstream tag commit (乾淨 checkout, 永不直接編輯): buzz `desktop-v0.5.30` / hermes `v1.0.0` / paperclip `v2026.1106.0` / tencentdb `v2.0.3` —— **這行會過期**, 真正的 pin 與「有沒有更新的 stable tag」一律跑 `scripts/outdated.sh` 問。Hermes 同一個 HEAD 上會保留 rc alias (目前 `v1.0.0` 與 `rc.3-v1.0.0`、`waived-rc.3-v1.0.0-1` 並存), 報告必須優先採 stable tag, 不能把 alias 當成 frontdoor pin 漂移。
+- **`upstream/`** = 4 個 git submodule, pin 在 upstream tag commit (乾淨 checkout, 永不直接編輯): buzz `desktop-v0.5.30` / hermes `v1.0.1` / paperclip `v2026.1207.0` / tencentdb `v2.0.4` —— **這行會過期**, 真正的 pin 與「有沒有更新的 stable tag」一律跑 `scripts/outdated.sh` 問。上游會在 release commit 上保留 prerelease alias (Hermes `v1.0.1` 旁有 `rc.3-v1.0.1`; Paperclip `v2026.1207.0` 旁有 `beta/`、`canary/`、`nightly/` 三個), 報告必須優先採 stable tag, 不能把 alias 當成 frontdoor pin 漂移 —— 這條規則只住在 `scripts/tag-family.sh`, `outdated.sh`、`upgrade-preflight.sh`、`upgrade.sh` 三者共用。submodule 是 shallow clone, preflight 會先補抓「舊 tag 到不了的目標 tag commit」再算 commit 數, 抓不到就印 `?`, 不印錯的數字。
 - **`patches/`** = 全部本地客製 (opc/Dockerfile、entrypoints、one-shot scripts)。build 前 `scripts/prepare.sh` 把 `patches/<proj>/` rsync 進 `upstream/<proj>/opc/` (冪等)。**改 image 一律改 `patches/`, 不改 upstream 主 Dockerfile。**
 - **`patches/nix-seed/`** 是獨立 build context。nix 2.35.2 + nixpkgs `8be7bd0c83f1` 建出 `/nix-seed`；13 個工具含診斷用 `ps`/`ss`/`lsof` 與租戶用的 PostgreSQL、Valkey client。每個消費端 image 都會複製 seed。改工具須同步 Dockerfile 與 daemon 的 `SEED_TOOLS`（不變量 3）。
   **`depends_on` 只排啟動，不排 build。** 每個 `FROM ${NIX_SEED_IMAGE} AS nix-seed` 的 service 都必須宣告 `additional_contexts: nix-seed: "service:nix-seed"`，再 `COPY --from=nix-seed`。不用在 `setup.sh` 先 build seed；本機快取會掩蓋缺邊，乾淨安裝才會出現 `pull access denied`。見[建置與升版](docs/agents/build-and-upgrades.md)。
@@ -212,7 +212,7 @@ tests/buzz-event-gate.sh     # buzz patch 是否真的進了 artefact
 - `patches/paperclip/podenv/` — `podenv` CLI + `bootstrap.sql` (與 devenv 共用 control database, 只多自己的 table); image 內落在 `/usr/local/lib/podenv/`, symlink 到 `/usr/local/bin/podenv`。schema 由 `opc-podenv-seed.sh` 每次開機套用
 - `patches/paperclip/skills/podenv/` — first-party skill: 何時用 podenv 而非 devenv (機制強制, 不只是建議)、`provision`/`release`/`list` 用法、MySQL 5.7 完整範例
 - `scripts/prepare.sh` — 同步 patches 並檢查副本一致。兩個 Hermes entrypoint 的 `OPC_CONFIG_VERSION` 必須等於上游 `_config_version`；先讀中間每個 `_migrate_to_N` 才 bump。`OPC_CONFIG_VERSION_LEGACY=34` 只供既有無版本欄的檔重新入梯，凍結不動。
-- `scripts/` 放操作工具：`outdated.sh` 依目前 pin 判 stable tag，`upgrade-preflight.sh` 做唯讀檢查，`upgrade.sh` 未獲 `OPC_UPGRADE_ACK_FINDINGS=1` 不會帶 findings 繼續。`load-env` 供 setup、upgrade 與 tests 共用；`host-sync` worker 與 hooks 負責同步，GitHub / Claude 腳本是薄 wrapper。
+- `scripts/` 放操作工具：`outdated.sh` 依目前 pin 判 stable tag，`upgrade-preflight.sh` 做唯讀檢查 (patch 探測從 patch 自己的 `--- a/` 標頭取檔、依 Dockerfile 順序疊加套用)，`tag-family.sh` 是三支升版工具共用的「HEAD 上哪個 tag 是 pin」規則，`upgrade.sh` 未獲 `OPC_UPGRADE_ACK_FINDINGS=1` 不會帶 findings 繼續。`load-env` 供 setup、upgrade 與 tests 共用；`host-sync` worker 與 hooks 負責同步，GitHub / Claude 腳本是薄 wrapper。
 - `tests/` 放驗證工具。`audit-bootstrap.sh` 查每份狀態有無產生者；`connectivity.sh` 驗連通，**不證明 migration 前進**；`migrations.sh` 比對資料庫與 pin、Hermes config，以及 TencentDB meta routes。功能改動跑對應 gate；乾淨安裝走 `fresh-install.sh`。`s3-pins.sh` 是 S3 image 的離線 pin gate (見架構 devenv 段); 它證明「拉得到」只能靠 `--pull`, `fresh-install.sh` 共用 image cache 證明不了。各 gate 的涵蓋範圍與離線 fixture 見[建置與升版](docs/agents/build-and-upgrades.md)。
 - `upstream/<proj>/opc/` — prepare.sh 產物, 勿手改
 - `tests/acp-smoke-test.mjs` — omp ACP handshake 驗證 script (在 paperclip 容器內跑)

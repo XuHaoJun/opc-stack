@@ -9,7 +9,10 @@
 # document is not a check.
 #
 # Touches nothing: no checkout, no ref update, no container, no volume. The
-# only network use is `git fetch --tags` on the submodule.
+# only network use is `git fetch --tags` on the submodule, plus — when the
+# submodule is a shallow clone — one fetch that deepens its object store to the
+# old tag, so the commit count is real (it writes no ref, only objects and
+# .git/shallow).
 #
 # Exit codes (the skill and scripts/upgrade.sh both branch on these):
 #   0  nothing needs a human decision — the upgrade is mechanical
@@ -17,6 +20,8 @@
 #   2  cannot report (unknown component, missing submodule, tag not on origin)
 set -uo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=scripts/tag-family.sh
+. scripts/tag-family.sh
 
 PROJ="${1:-}"
 TAG="${2:-}"
@@ -78,14 +83,32 @@ fi
 
 # The pin is what a tag POINTS AT, not what `git describe` invents: describe
 # reports buzz as `mobile-v0.11.0-rc.2-22-g…`, which is not a tag anybody set.
-OLD="$(git -C "$UP" tag --points-at HEAD 2>/dev/null | head -1)"
+# Among the tags at HEAD the stable one wins over prerelease aliases of the
+# same commit (scripts/tag-family.sh).
+OLD="$(opc_head_pin_tag "$UP")"
 [ -n "$OLD" ] || OLD="$(git -C "$UP" rev-parse --short HEAD)"
 
 printf '── upgrade preflight: %s %s → %s ──\n' "$PROJ" "$OLD" "$TAG"
 
 # ── delta ───────────────────────────────────────────────────────────────
 section "delta"
-COMMITS="$(git -C "$UP" rev-list --count "$OLD..$TAG" 2>/dev/null || echo '?')"
+# The submodules are shallow clones. Without the history between the tags,
+# rev-list counts against a truncated graph and prints a plausible wrong number
+# (1 for Hermes v1.0.0..v1.0.1, really 1545). Fetch exactly the commits of $TAG
+# that $OLD cannot reach — what OLD..TAG means — and count only if that worked.
+# (--shallow-exclude cuts the graph just above $OLD, so merge-base stays empty
+# afterwards; it cannot be the success test.) A "?" reads as a question; a wrong
+# number reads as data.
+COMMITS='?'
+if [ "$(git -C "$UP" rev-parse -q --verify "$OLD^{commit}" 2>/dev/null)" = \
+     "$(git -C "$UP" rev-parse -q --verify "$TAG^{commit}" 2>/dev/null)" ]; then
+  COMMITS=0   # git refuses a shallow-exclude fetch that would send nothing
+elif [ "$(git -C "$UP" rev-parse --is-shallow-repository 2>/dev/null)" != true ] || \
+   git -C "$UP" fetch --quiet --no-tags origin --shallow-exclude="$OLD" "refs/tags/$TAG" 2>/dev/null; then
+  COMMITS="$(git -C "$UP" rev-list --count "$OLD..$TAG" 2>/dev/null || echo '?')"
+else
+  note "warning: shallow clone and the history back to $OLD could not be fetched — commit count unknown"
+fi
 FILES="$(git -C "$UP" diff --name-only "$OLD..$TAG" 2>/dev/null | wc -l | tr -d ' ')"
 note "$COMMITS commits, $FILES files changed"
 case "$TAG" in
@@ -156,6 +179,49 @@ for src in ${ADAPTED_FROM[$PROJ]}; do
   fi
 done
 
+# ── patch probe ─────────────────────────────────────────────────────────
+# probe_patch_chain "<label>|<patch>|<consequence>" ...
+# Applies the patches IN ORDER, with --fuzz=0, to the target tag's copy of the
+# files they edit — the same sequence the Dockerfile runs, so a hunk that sits
+# on a line an earlier patch added is judged the way the build judges it. The
+# file list comes from the patches' own `--- a/` headers: a hard-coded list once
+# left out one file, and the probe reported a clean patch as broken. A patch
+# that fails is not applied, so the next one is judged against the tree the
+# build would never reach — still worth reporting, and reported separately.
+probe_patch_chain() {
+  local spec label pf pf_abs conseq tmp targets missing t
+  tmp="$(mktemp -d)"
+  for spec in "$@"; do
+    IFS='|' read -r label pf conseq <<<"$spec"
+    if [ ! -f "$pf" ]; then
+      finding "overlay patch missing: $pf"
+      continue
+    fi
+    pf_abs="$PWD/$pf"
+    targets="$(sed -n -E 's|^--- a/([^[:space:]]+).*|\1|p' "$pf" | sort -u)"
+    missing=""
+    for t in $targets; do
+      if ! git -C "$UP" cat-file -e "$TAG:$t" 2>/dev/null; then
+        missing="$missing $t"
+      elif [ ! -e "$tmp/$t" ]; then
+        mkdir -p "$tmp/$(dirname "$t")"
+        git -C "$UP" show "$TAG:$t" > "$tmp/$t"
+      fi
+    done
+    if [ -n "$missing" ]; then
+      finding "$label target GONE at $TAG:$missing — the patch has no target any more"
+      continue
+    fi
+    if (cd "$tmp" && patch -p1 --fuzz=0 --dry-run --force < "$pf_abs" >/dev/null 2>&1); then
+      (cd "$tmp" && patch -p1 --fuzz=0 --force --no-backup-if-mismatch < "$pf_abs" >/dev/null 2>&1)
+      note "$label applies cleanly at $TAG"
+    else
+      finding "$label does NOT apply at $TAG — $conseq"
+    fi
+  done
+  rm -rf "$tmp"
+}
+
 # ── per-component probes ────────────────────────────────────────────────
 section "component probes"
 case "$PROJ" in
@@ -187,23 +253,8 @@ buzz)
       finding "buzz-acp anchor GONE at $TAG: $anchor — the memory-ingress patch must be regenerated"
     fi
   done
-  pf="patches/buzz/patches/opc-memory-ingress-meta.patch"
-  if [ -f "$pf" ]; then
-    pf_abs="$PWD/$pf"
-    tmp="$(mktemp -d)"
-    if git -C "$UP" archive "$TAG" crates/buzz-acp/src/queue.rs crates/buzz-acp/src/pool.rs crates/buzz-acp/src/acp.rs 2>/dev/null | tar -x -C "$tmp"; then
-      if (cd "$tmp" && patch -p1 --fuzz=0 --dry-run --force < "$pf_abs" >/dev/null 2>&1); then
-        note "memory-ingress metadata patch applies cleanly at $TAG"
-      else
-        finding "memory-ingress metadata patch does NOT apply at $TAG — regenerate it, or the buzz build stops"
-      fi
-    else
-      finding "memory-ingress patch targets are gone at $TAG — the patch has no target any more"
-    fi
-    rm -rf "$tmp"
-  else
-    finding "overlay patch missing: $pf"
-  fi
+  probe_patch_chain \
+    "memory-ingress metadata patch|patches/buzz/patches/opc-memory-ingress-meta.patch|regenerate it, or the buzz build stops"
 
   # Silo/mc pins. opc runs Buzz upstream's pinned pgsty/silo + pgsty/mc (buzz-minio,
   # buzz-minio-init, devenv-s3, paperclip's minio-client stage). Read the TARGET tag
@@ -362,46 +413,28 @@ hermes)
   if ! git -C "$UP" show "$TAG:acp_adapter/content.py" 2>/dev/null | grep -q '"\\n".join(text_parts)'; then
     finding "acp_adapter/content.py no longer joins with \"\\\\n\".join(text_parts) at $TAG — the sidecar patch's hunk context moved, regenerate it"
   fi
-  pf="patches/buzz/patches/hermes-acp-memory-ingress.patch"
-  if [ -f "$pf" ]; then
-    pf_abs="$PWD/$pf"
-    tmp="$(mktemp -d)"
-    if git -C "$UP" archive "$TAG" \
-      acp_adapter/content.py acp_adapter/gateway_server.py acp_adapter/gateway_media.py \
-      agent/conversation_loop.py agent/memory_manager.py agent/turn_facade.py run_agent.py \
-      gateway/session_cli_turn.py gateway/session_controls.py gateway/session_authority.py \
-      gateway/run_turn_runner.py tui_gateway/contracts/canonical_sessions.py \
-      2>/dev/null | tar -x -C "$tmp"; then
-      if (cd "$tmp" && patch -p1 --fuzz=0 --dry-run --force < "$pf_abs" >/dev/null 2>&1); then
-        note "ACP sidecar patch applies cleanly at $TAG"
-      else
-        finding "ACP sidecar patch does NOT apply at $TAG — regenerate it, or the frontdoor build stops"
-      fi
-    else
-      finding "sidecar patch targets are gone at $TAG — the patch has no target any more"
-    fi
-    rm -rf "$tmp"
+  # Decision D3: upstream retires the standalone dashboard into the Webapp. The
+  # public tracker (#160209) closed on 2026-12-10 with D3 moved to upstream's
+  # private Linear, so the only public trace is this gate: it sends HERMES CLOUD
+  # dashboards to their Webapp and returns None everywhere else. If it widens or
+  # disappears, re-decide hermes-dashboard and invariant 8's dashboard exception
+  # (docs/agents/hermes-runtime.md, "dashboard：觀察者, 待淘汰").
+  d3_fn() { git -C "$UP" show "$1:hermes_cli/web_routers/status.py" 2>/dev/null | \
+    awk '/^def _hosted_webapp_move\(/ {on=1; print; next} on && /^(def|class) / {exit} on {print}'; }
+  d3_old="$(d3_fn "$OLD")"; d3_new="$(d3_fn "$TAG")"
+  if [ -z "$d3_new" ]; then
+    finding "dashboard→Webapp move gate (_hosted_webapp_move) is GONE at $TAG — D3 may have landed; re-decide the standalone hermes-dashboard"
+  elif [ "$d3_old" != "$d3_new" ]; then
+    finding "dashboard→Webapp move gate CHANGED at $TAG — read it: if it reaches self-hosted dashboards, D3 landed; re-decide the standalone hermes-dashboard"
+    note "      git -C $UP diff $OLD..$TAG -- hermes_cli/web_routers/status.py"
   else
-    finding "overlay patch missing: $pf"
+    note "dashboard→Webapp move gate unchanged (D3 still Cloud-only)"
   fi
-  # Gateway guards (observer dashboard + attach-only ACP): applied with --fuzz=0
-  # by both the frontdoor and the hermes image builds, after the sidecar patch.
-  # opc_guards.py is created by the patch, so only the edited files are archived.
-  pf="patches/buzz/patches/hermes-opc-gateway-guards.patch"
-  if [ -f "$pf" ]; then
-    pf_abs="$PWD/$pf"
-    tmp="$(mktemp -d)"
-    if git -C "$UP" archive "$TAG" hermes_cli/gateway_runtime.py \
-      hermes_cli/web_server.py hermes_cli/web_server_session_relay.py 2>/dev/null | tar -x -C "$tmp" \
-      && (cd "$tmp" && patch -p1 --fuzz=0 --dry-run --force < "$pf_abs" >/dev/null 2>&1); then
-      note "gateway guards patch applies cleanly at $TAG"
-    else
-      finding "gateway guards patch does NOT apply at $TAG — dashboard observer/attach-only would break"
-    fi
-    rm -rf "$tmp"
-  else
-    finding "overlay patch missing: $pf"
-  fi
+  # Both image builds apply these two, in this order, with --fuzz=0
+  # (patches/hermes/Dockerfile and patches/buzz/Dockerfile).
+  probe_patch_chain \
+    "ACP sidecar patch|patches/buzz/patches/hermes-acp-memory-ingress.patch|regenerate it, or the frontdoor build stops" \
+    "gateway guards patch|patches/buzz/patches/hermes-opc-gateway-guards.patch|dashboard observer/attach-only would break"
   ;;
 
 tencentdb)
